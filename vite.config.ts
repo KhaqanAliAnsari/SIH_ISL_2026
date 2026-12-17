@@ -15,7 +15,7 @@ export default defineConfig(() => {
       // Target modern Chromium (Android WebView 10+) — eliminates transpilation polyfills
       target: 'esnext',
       // esbuild minifier: ~3x faster than terser, near-identical output
-      minify: 'esbuild',
+      minify: 'esbuild' as const,
       // Raise warning threshold — MediaPipe chunks are intentionally large
       chunkSizeWarningLimit: 8000,
       rollupOptions: {
@@ -46,7 +46,7 @@ export default defineConfig(() => {
     },
     worker: {
       // Bundle web workers as ES modules for better tree-shaking
-      format: 'es',
+      format: 'es' as const,
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

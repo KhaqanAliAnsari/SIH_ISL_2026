@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Capacitor } from '@capacitor/core';
+import { CheckCircle2, LogOut, X } from "lucide-react";
+import { LiquidGlass, LiquidGlassButton } from "quick-liquid/react";
+import { LiquidModal } from "./components/LiquidModal";
 import { HeaderBar } from "./components/HeaderBar";
 import { VideoPanel } from "./components/VideoPanel";
 import { AIAssistPanel } from "./components/AIAssistPanel";
@@ -81,13 +84,32 @@ export default function App() {
   );
   const [snapshots, setSnapshots] = useState<string[]>([]);
 
-  // Modals state
+  // Modals state & trigger refs for QuickLiquid flow transitions
   const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
   const [isInterpreterModalOpen, setIsInterpreterModalOpen] = useState(false);
   const [isCustomerViewOpen, setIsCustomerViewOpen] = useState(false);
   const [isApiSettingsOpen, setIsApiSettingsOpen] = useState(false);
+  const [isEndSessionConfirmOpen, setIsEndSessionConfirmOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [editingField, setEditingField] = useState<KYCField | null>(null);
   const [reSignFieldLabel, setReSignFieldLabel] = useState<string | null>(null);
+
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const customerViewTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const apiSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const auditTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // 7 Progress Steps per RBI V-CIP
   const [steps, setSteps] = useState<ProgressStep[]>([
@@ -561,7 +583,7 @@ export default function App() {
 
   return (
     <div 
-      className="w-full h-full min-h-[100dvh] font-sans flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-none"
+      className="relative w-full h-full min-h-[100dvh] font-sans flex flex-col ql-ambient-backdrop text-zinc-100 overflow-hidden select-none"
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
@@ -569,6 +591,10 @@ export default function App() {
         paddingRight: 'env(safe-area-inset-right)'
       }}
     >
+      {/* Subtle architectural backdrop grid behind glass panels */}
+      <div className="pointer-events-none absolute inset-0 ql-grid-lines opacity-70" aria-hidden="true" />
+      <div className="pointer-events-none absolute inset-0 ql-diagonal-beams opacity-60" aria-hidden="true" />
+
       {/* 1. Header Bar */}
       <HeaderBar
         status={status}
@@ -581,10 +607,12 @@ export default function App() {
         branch={branch}
         onOpenCustomerView={() => setIsCustomerViewOpen(true)}
         onOpenApiSettings={() => setIsApiSettingsOpen(true)}
+        customerViewTriggerRef={customerViewTriggerRef}
+        apiSettingsTriggerRef={apiSettingsTriggerRef}
       />
 
       {/* 2. Main Workstation Area */}
-      <main className="flex-1 p-3 flex flex-col lg:grid lg:grid-cols-12 gap-3 min-h-0 overflow-y-auto lg:overflow-hidden">
+      <main className="relative z-10 flex-1 p-3 flex flex-col lg:grid lg:grid-cols-12 gap-3 min-h-0 overflow-y-auto lg:overflow-hidden">
         <VideoPanel
           demoState={demoState}
           livenessCode={livenessCode}
@@ -594,7 +622,7 @@ export default function App() {
           customerAadhaar={customerAadhaar}
           onCaptureSnapshot={(dataUrl) => {
             setSnapshots((prev) => [...prev, dataUrl]);
-            alert("HD Snapshot captured & logged to RBI Audit Trail.");
+            showToast("HD Snapshot captured & logged to RBI Audit Trail.");
           }}
           onTriggerLiveness={handleTriggerLiveness}
           currentStepLabel={
@@ -639,15 +667,79 @@ export default function App() {
       <FooterControls
         notes={officialNotes}
         onNotesChange={setOfficialNotes}
-        onSaveLater={() => alert("Session draft saved to local server.")}
-        onEndSession={() => {
-          if (confirm("End Video-CIP session and generate audit summary?")) {
-            setIsAuditModalOpen(true);
-          }
-        }}
+        onSaveLater={() => showToast("Session draft saved to local server.")}
+        onEndSession={() => setIsEndSessionConfirmOpen(true)}
         onSubmitAudit={() => setIsAuditModalOpen(true)}
         isAllConfirmed={isAllConfirmed}
+        auditTriggerRef={auditTriggerRef}
       />
+
+      {/* QuickLiquid Toast Notification */}
+      {toastMessage && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+          <LiquidGlass
+            className="border border-emerald-400/35 shadow-2xl"
+            config={{
+              material: "regular",
+              appearance: "dark",
+              borderRadius: 14,
+              quality: "medium",
+              blur: 14,
+              tintOpacity: 0.2,
+              refractionStrength: 18,
+              elevation: 2,
+            }}
+            animateIn
+          >
+            <div className="px-4 py-2.5 flex items-center gap-2 text-xs font-semibold text-emerald-100">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{toastMessage}</span>
+            </div>
+          </LiquidGlass>
+        </div>
+      )}
+
+      {/* End Session Confirmation Modal */}
+      <LiquidModal
+        isOpen={isEndSessionConfirmOpen}
+        onClose={() => setIsEndSessionConfirmOpen(false)}
+        ariaLabel="End Video-CIP Session"
+        maxWidthClass="max-w-sm"
+      >
+        <div className="p-4 bg-zinc-950/60 border-b border-white/10 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-white">
+            <LogOut className="w-4 h-4 text-rose-400" />
+            <span>End Video-CIP Session</span>
+          </div>
+          <LiquidGlassButton
+            onClick={() => setIsEndSessionConfirmOpen(false)}
+            aria-label="Close confirmation"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </LiquidGlassButton>
+        </div>
+        <div className="p-5 text-xs text-zinc-300 leading-relaxed">
+          End the current Video-CIP session and generate the RBI concurrent audit summary?
+        </div>
+        <div className="p-4 bg-zinc-950/60 border-t border-white/10 flex justify-end gap-2 shrink-0">
+          <LiquidGlassButton
+            onClick={() => setIsEndSessionConfirmOpen(false)}
+            className="px-3.5 py-1.5 bg-white/8 hover:bg-white/14 border border-white/12 text-zinc-200 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+          >
+            Cancel
+          </LiquidGlassButton>
+          <LiquidGlassButton
+            onClick={() => {
+              setIsEndSessionConfirmOpen(false);
+              setIsAuditModalOpen(true);
+            }}
+            className="px-4 py-1.5 bg-rose-600/90 hover:bg-rose-500 text-white font-bold text-xs rounded-lg border border-rose-400/35 transition-colors cursor-pointer"
+          >
+            End &amp; Review Audit
+          </LiquidGlassButton>
+        </div>
+      </LiquidModal>
 
       {/* Modals */}
       <AuditModal
@@ -655,6 +747,7 @@ export default function App() {
         onClose={() => setIsAuditModalOpen(false)}
         sessionData={currentSessionData}
         fields={fields}
+        triggerRef={auditTriggerRef}
       />
 
       <EditFieldModal
@@ -678,11 +771,13 @@ export default function App() {
         livenessMatchIndex={livenessMatchIndex}
         isLivenessStep={demoState === "liveness_code_step"}
         customerName={customerName}
+        triggerRef={customerViewTriggerRef}
       />
 
       <ApiSettingsModal
         isOpen={isApiSettingsOpen}
         onClose={() => setIsApiSettingsOpen(false)}
+        triggerRef={apiSettingsTriggerRef}
       />
     </div>
   );

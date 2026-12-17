@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from "react";
 import { encodeNpy } from "../lib/dtwEngine";
-import { Camera, X, CheckCircle2, AlertCircle } from "lucide-react";
+import { Camera, X, CheckCircle2 } from "lucide-react";
+import { LiquidGlassButton } from "quick-liquid/react";
+import { LiquidModal } from "./LiquidModal";
 
 interface TemplateRecorderModalProps {
   isOpen: boolean;
@@ -201,100 +203,113 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
     savingRef.current = false;
   };
 
-  if (!isOpen) return null;
-
   return (
-    <div className="fixed inset-0 bg-black/80 z-[100] flex items-center justify-center backdrop-blur-sm">
-      <div className="bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl w-[400px] overflow-hidden flex flex-col">
-        <div className="flex items-center justify-between p-4 border-b border-zinc-800 bg-zinc-950">
-          <h2 className="text-white font-bold flex items-center gap-2">
-            <Camera className="w-5 h-5 text-sky-400" />
-            Sign Record Mode (In-Browser)
-          </h2>
-          <button onClick={onClose} className="text-zinc-400 hover:text-white">
-            <X className="w-5 h-5" />
-          </button>
+    <LiquidModal
+      isOpen={isOpen}
+      onClose={onClose}
+      ariaLabel="Sign Record Mode (In-Browser)"
+      maxWidthClass="max-w-[400px]"
+    >
+      <div className="flex items-center justify-between p-4 border-b border-white/10 bg-zinc-950/60 shrink-0">
+        <h2 className="text-white font-bold flex items-center gap-2 text-sm">
+          <Camera className="w-5 h-5 text-sky-400" />
+          Sign Record Mode (In-Browser)
+        </h2>
+        <LiquidGlassButton
+          onClick={onClose}
+          aria-label="Close sign recorder"
+          className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+        >
+          <X className="w-5 h-5" />
+        </LiquidGlassButton>
+      </div>
+
+      <div className="p-5 flex flex-col gap-4">
+        <div className="bg-sky-500/12 border border-sky-400/30 rounded-xl p-3 text-xs text-sky-200 leading-relaxed">
+          Recording directly in the browser ensures the extracted features perfectly match the live recognition model, eliminating sync bugs.
         </div>
 
-        <div className="p-5 flex flex-col gap-4">
-          <div className="bg-sky-500/10 border border-sky-500/20 rounded p-3 text-xs text-sky-200 leading-relaxed">
-            Recording directly in the browser ensures the extracted features perfectly match the live recognition model, eliminating sync bugs.
-          </div>
+        <div>
+          <label className="text-xs font-mono text-zinc-300 block mb-1">
+            Gesture Name (e.g. hello)
+          </label>
+          <input
+            type="text"
+            value={gestureName}
+            onChange={(e) => setGestureName(e.target.value)}
+            disabled={state !== 'IDLE' && state !== 'DONE'}
+            className="w-full bg-zinc-950/75 border border-white/15 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-400 disabled:opacity-50"
+          />
+        </div>
 
-          <div>
-            <label className="text-xs font-mono text-zinc-400 block mb-1">Gesture Name (e.g. hello)</label>
-            <input
-              type="text"
-              value={gestureName}
-              onChange={(e) => setGestureName(e.target.value)}
-              disabled={state !== 'IDLE' && state !== 'DONE'}
-              className="w-full bg-zinc-950 border border-zinc-700 rounded px-3 py-2 text-white focus:outline-none focus:border-sky-500 disabled:opacity-50"
-            />
-          </div>
-
-          <div className="h-24 flex items-center justify-center bg-zinc-950 rounded-lg border border-zinc-800 relative overflow-hidden">
-            {state === 'IDLE' && (
-              <span className="text-zinc-500 text-sm font-mono">Ready to record {TEMPLATES_PER_CLASS} variations.</span>
-            )}
-            
-            {state === 'COUNTDOWN' && (
-              <div className="text-center">
-                <div className="text-amber-500 text-3xl font-black">{countdown.toFixed(1)}s</div>
-                <div className="text-amber-500/60 text-[10px] uppercase font-bold tracking-widest mt-1">Get Ready</div>
-              </div>
-            )}
-            
-            {state === 'RECORDING' && (
-              <div className="text-center w-full px-4">
-                <div className="text-red-500 font-bold uppercase tracking-widest animate-pulse flex items-center justify-center gap-2 mb-2">
-                  <div className="w-3 h-3 rounded-full bg-red-500" />
-                  Recording
-                </div>
-                <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
-                  <div className="h-full bg-red-500" style={{ width: `${(frameCount / MAX_FRAMES) * 100}%` }} />
-                </div>
-              </div>
-            )}
-
-            {state === 'SAVED' && (
-              <div className="text-center">
-                <CheckCircle2 className="w-8 h-8 text-green-500 mx-auto mb-1" />
-                <div className="text-green-400 text-xs font-mono">Saved {lastSavedFile}</div>
-              </div>
-            )}
-
-            {state === 'DONE' && (
-              <div className="text-center">
-                <CheckCircle2 className="w-8 h-8 text-sky-400 mx-auto mb-1" />
-                <div className="text-sky-400 text-sm font-bold">All {TEMPLATES_PER_CLASS} Variations Saved!</div>
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between mt-2">
-            <span className="text-xs text-zinc-400 font-mono">
-              Progress: <strong className="text-white">{recordedCount}/{TEMPLATES_PER_CLASS}</strong>
+        <div className="h-24 flex items-center justify-center bg-zinc-950/70 rounded-xl border border-white/10 relative overflow-hidden">
+          {state === 'IDLE' && (
+            <span className="text-zinc-400 text-sm font-mono">
+              Ready to record {TEMPLATES_PER_CLASS} variations.
             </span>
-            
-            {state === 'IDLE' || state === 'DONE' ? (
-              <button
-                onClick={handleStart}
-                disabled={!gestureName.trim()}
-                className="bg-sky-500 hover:bg-sky-400 disabled:bg-zinc-800 disabled:text-zinc-500 text-black font-bold px-4 py-2 rounded text-sm transition-colors"
-              >
-                {state === 'DONE' ? "Record Another" : "Start Auto-Batch"}
-              </button>
-            ) : (
-              <button
-                onClick={handleCancel}
-                className="bg-red-500/20 hover:bg-red-500/30 text-red-400 font-bold px-4 py-2 rounded text-sm transition-colors"
-              >
-                Cancel
-              </button>
-            )}
-          </div>
+          )}
+
+          {state === 'COUNTDOWN' && (
+            <div className="text-center">
+              <div className="text-amber-400 text-3xl font-black">{countdown.toFixed(1)}s</div>
+              <div className="text-amber-400/70 text-[10px] uppercase font-bold tracking-widest mt-1">
+                Get Ready
+              </div>
+            </div>
+          )}
+
+          {state === 'RECORDING' && (
+            <div className="text-center w-full px-4">
+              <div className="text-red-400 font-bold uppercase tracking-widest animate-pulse flex items-center justify-center gap-2 mb-2">
+                <div className="w-3 h-3 rounded-full bg-red-500" />
+                Recording
+              </div>
+              <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                <div className="h-full bg-red-500" style={{ width: `${(frameCount / MAX_FRAMES) * 100}%` }} />
+              </div>
+            </div>
+          )}
+
+          {state === 'SAVED' && (
+            <div className="text-center">
+              <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto mb-1" />
+              <div className="text-emerald-300 text-xs font-mono">Saved {lastSavedFile}</div>
+            </div>
+          )}
+
+          {state === 'DONE' && (
+            <div className="text-center">
+              <CheckCircle2 className="w-8 h-8 text-sky-400 mx-auto mb-1" />
+              <div className="text-sky-300 text-sm font-bold">
+                All {TEMPLATES_PER_CLASS} Variations Saved!
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between mt-2">
+          <span className="text-xs text-zinc-400 font-mono">
+            Progress: <strong className="text-white">{recordedCount}/{TEMPLATES_PER_CLASS}</strong>
+          </span>
+
+          {state === 'IDLE' || state === 'DONE' ? (
+            <LiquidGlassButton
+              onClick={handleStart}
+              disabled={!gestureName.trim()}
+              className="bg-sky-500 hover:bg-sky-400 disabled:bg-zinc-800/60 disabled:text-zinc-500 text-black font-bold px-4 py-2 rounded-lg text-sm transition-colors cursor-pointer"
+            >
+              {state === 'DONE' ? "Record Another" : "Start Auto-Batch"}
+            </LiquidGlassButton>
+          ) : (
+            <LiquidGlassButton
+              onClick={handleCancel}
+              className="bg-red-500/20 hover:bg-red-500/30 border border-red-400/30 text-red-300 font-bold px-4 py-2 rounded-lg text-sm transition-colors cursor-pointer"
+            >
+              Cancel
+            </LiquidGlassButton>
+          )}
         </div>
       </div>
-    </div>
+    </LiquidModal>
   );
 };
