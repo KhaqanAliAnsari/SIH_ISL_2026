@@ -1,18 +1,18 @@
 # Graph Report - SIH_ISL_2026  (2026-12-17)
 
 ## Corpus Check
-- 77 files · ~150,653 words
+- 80 files · ~152,405 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 329 file(s) not represented in the graph (top: .npy 300, .xml 10, (none) 4)
-- WARNING: 329 of 435 files seen (76%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
+- WARNING: 329 of 438 files seen (75%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 1248 nodes · 1778 edges · 92 communities (43 shown, 49 thin omitted)
-- Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 85 edges (avg confidence: 0.86)
+- 1290 nodes · 1877 edges · 92 communities (43 shown, 49 thin omitted)
+- Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 89 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `a14547ea`
+- Built from commit: `cf2ee24f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -21,6 +21,7 @@
 - EmscriptenEH
 - readdir
 - readdir
+- mem0ai@^3.1.6
 - vision_wasm_internal.js
 - App.tsx
 - index.ts
@@ -79,7 +80,6 @@
 - syncfs
 - syncfs
 - @capacitor/cli
-- motion
 - convertReturnValue
 - custom_emscripten_dbgn
 - ExitStatus
@@ -115,14 +115,14 @@
 ## Surprising Connections (you probably didn't know these)
 - `Q: Free tier APIs fail all the time during live demos. How did you handle Gemini rate limits (429s)?` --references--> `GeminiKeyPool`  [INFERRED]
   Q&A.md → api/geminiPool.ts
-- `B1. Create `src/lib/visionWorker.ts`` --references--> `extractHolisticFeatureVector()`  [INFERRED]
-  needsTOBedone.md → src/lib/holisticLandmarker.ts
-- `B3. Modify `src/lib/holisticLandmarker.ts`` --references--> `HolisticResult`  [INFERRED]
-  needsTOBedone.md → src/lib/holisticLandmarker.ts
 - `D2. Parallel model + template loading` --references--> `toggleWebcam()`  [INFERRED]
   needsTOBedone.md → src/components/VideoPanel.tsx
-- `B3. Modify `src/lib/holisticLandmarker.ts`` --references--> `extractHolisticFeatureVector()`  [INFERRED]
-  needsTOBedone.md → src/lib/holisticLandmarker.ts
+- `Obsidian CLI Skill` --conceptually_related_to--> `Obsidian Flavored Markdown Skill`  [INFERRED]
+  .agents/skills/obsidian-cli/SKILL.md → .agents/skills/obsidian-markdown/SKILL.md
+- `TemplateRecorderModal()` --calls--> `LiquidModal()`  [EXTRACTED]
+  src/components/TemplateRecorderModal.tsx → src/components/LiquidModal.tsx
+- `saveTemplate()` --calls--> `saveCustomTemplate()`  [EXTRACTED]
+  src/components/TemplateRecorderModal.tsx → src/lib/templateStore.ts
 
 ## Import Cycles
 - None detected.
@@ -147,8 +147,8 @@ Cohesion: 0.12
 Nodes (15): compute_dtw_distance(), load_templates(), run_pipeline(), draw_overlay(), main(), draw_overlay(), main(), parse_args() (+7 more)
 
 ### Community 41 - "SIH ISL 2026 — Performance Overhaul: Needs To Be Done"
-Cohesion: 0.11
-Nodes (18): A1. Fix camera resolution in browser/web mode, A2. Switch to `pose_landmarker_lite` everywhere, A3. Decouple pose detection rate from hand detection rate, A4. Remove 20% debug log sampling in dtwWorker, ✅ Already Done (Do NOT Touch), C1. Set WebView renderer priority, C2. Verify COOP/COEP in production (Vercel + Android), D1. Prefetch templates in `index.html` (+10 more)
+Cohesion: 0.08
+Nodes (24): A1. Fix camera resolution in browser/web mode, A2. Switch to `pose_landmarker_lite` everywhere, A3. Decouple pose detection rate from hand detection rate, A4. Remove 20% debug log sampling in dtwWorker, ✅ Already Done (Do NOT Touch), B1. Create `src/lib/visionWorker.ts`, B2. Create `src/lib/visionEngine.ts`, B3. Modify `src/lib/holisticLandmarker.ts` (+16 more)
 
 ### Community 42 - "compilerOptions"
 Cohesion: 0.12
@@ -163,8 +163,8 @@ Cohesion: 0.08
 Nodes (24): dependencies, @capacitor/android@^8.5.0, @capacitor/camera@^8.2.3, @capacitor/core@^8.5.0, @capacitor/haptics@^8.0.2, @capacitor/splash-screen@^8.0.2, @capacitor/status-bar@^8.0.3, dotenv@^17.2.3 (+16 more)
 
 ### Community 61 - "VideoPanel.tsx"
-Cohesion: 0.07
-Nodes (54): B1. Create `src/lib/visionWorker.ts`, B2. Create `src/lib/visionEngine.ts`, B3. Modify `src/lib/holisticLandmarker.ts`, B4. Modify `src/components/VideoPanel.tsx`, B5. Update `src/lib/holisticLandmarker.ts` exports, 🚀 Phase B — MAIN WIN: Vision Web Worker Migration, @capacitor/core, @mediapipe/tasks-vision (+46 more)
+Cohesion: 0.06
+Nodes (61): @mediapipe/tasks-vision@^1.0.1, @mediapipe/tasks-vision, LiquidPopoverPanel(), LiquidPopoverPanelProps, TemplateRecorderModal(), handleStart(), saveTemplate(), startCountdown() (+53 more)
 
 ### Community 66 - "abort"
 Cohesion: 0.18
@@ -175,8 +175,8 @@ Cohesion: 0.14
 Nodes (19): devDependencies, autoprefixer@^10.4.21, esbuild@^0.25.0, tailwindcss@^4.1.14, tsx@^4.21.0, @types/express@^4.17.21, @types/node@^22.14.0, typescript@~5.8.2 (+11 more)
 
 ### Community 74 - "dtwWorker.ts"
-Cohesion: 0.19
-Nodes (11): dtwCurrRow, dtwDistance(), dtwPrevRow, euclideanDistance(), fillSnapshot(), GestureTemplateClass, GestureVariation, matchGesture() (+3 more)
+Cohesion: 0.10
+Nodes (29): BufferedFrame, buildResampledWindow(), dtwCurrRow, dtwDistance(), dtwPrevRow, fetchTemplateBuffer(), fillSnapshot(), GestureTemplateClass (+21 more)
 
 ### Community 75 - "abort"
 Cohesion: 0.18
@@ -308,14 +308,14 @@ Nodes (3): config, @capacitor/cli@^8.5.0, @capacitor/cli
 
 ## Knowledge Gaps
 - **19 isolated node(s):** `RFC-2279`, `RFC-3629`, `RFC-2279`, `RFC-3629`, `RFC-2279` (+14 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 742 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 747 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **49 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `LRUCache` connect `SIH 2026 - Master Q&A & Architectural Deep Dive` to `index.ts`?**
-  _High betweenness centrality (0.304) - this node is a cross-community bridge._
+  _High betweenness centrality (0.364) - this node is a cross-community bridge._
 - **Are the 62 inferred relationships involving `ModuleFactory()` (e.g. with `__asyncjs__mediapipe_map_buffer_jspi()` and `BeginGlQueryTiming()`) actually correct?**
   _`ModuleFactory()` has 62 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `RFC-2279`, `RFC-3629`, `RFC-2279` to the rest of the system?**
@@ -323,8 +323,8 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `vision_wasm_internal.js` be split into smaller, more focused modules?**
   _Cohesion score 0.009389671361502348 - nodes in this community are weakly interconnected._
 - **Why does `@google/genai` connect `index.ts` to `package.json`?**
-  _High betweenness centrality (0.221) - this node is a cross-community bridge._
+  _High betweenness centrality (0.278) - this node is a cross-community bridge._
 - **Should `App.tsx` be split into smaller, more focused modules?**
   _Cohesion score 0.05366336633663366 - nodes in this community are weakly interconnected._
 - **Why does `ModuleFactory()` connect `ModuleFactory` to `instantiateArrayBuffer`, `makeEntry`, `makeBlendState`, `createWasm`, `run`, `makeVertexAttributes`, `makeColorAttachments`, `convertReturnValue`, `custom_emscripten_dbgn`, `doCallback`, `fullscreenChange`, `makeDepthStencilState`, `vision_wasm_module_internal.js`, `registerType`?**
-  _High betweenness centrality (0.217) - this node is a cross-community bridge._
+  _High betweenness centrality (0.175) - this node is a cross-community bridge._

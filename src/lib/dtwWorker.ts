@@ -1,24 +1,41 @@
 /**
-* dtwWorker.ts
-*
-* Dedicated Web Worker for running heavy Dynamic Time Warping computations
-* without blocking the main browser UI thread.
-*
-* Performance notes:
-*   - Uses squared Euclidean distance (no per-cell Math.sqrt) for ~15-30% speedup.
-*   - Pre-allocated snapshot buffer avoids per-match GC pressure.
-*   - Sakoe-Chiba band (radius=5) constrains DTW from O(n²) to O(n·r).
-*   - Early cost pruning (maxCost) bails entire rows when no path can beat current best.
-*/
+ * dtwWorker.ts
+ *
+ * Dedicated Web Worker for Dynamic Time Warping gesture classification over
+ * scale- and aspect-normalized 99-D kinematic descriptors (hands + shoulders/elbows).
+ *
+ * Key upgrades:
+ *   - Converts legacy (40, 106) `.npy` templates and live frames identically via canonicalize106Frame().
+ *   - Timestamp-based resampling normalizes any live camera FPS (12-60fps) to 40-frame sequences.
+ *   - Margin-aware calibrated confidence + 2-hit debounce eliminates 1-frame flicker false triggers.
+ *   - Dynamically loads bundled static templates, Express `/api/templates`, and local IndexedDB overrides.
+ */
 
-const BUFFER_SIZE = 90; // 3 seconds at 30 fps
-const DEFAULT_THRESHOLD = 30.0;
-const FEATURE_DIM = 106;
+import {
+  CANONICAL_DIM,
+  FEATURE_DIM,
+  LEGACY_ASPECT_RATIO,
+  canonicalFrameDistance,
+  canonicalize106Frame,
+  type CanonicalFrame,
+} from "./gestureFeatures";
+import { listCustomTemplates } from "./templateStore";
+
+const BUFFER_SIZE = 120; // ~4s at 30fps, ~6-8s at lower mobile FPS
+const RESAMPLED_LEN = 40;
+const DEFAULT_THRESHOLD = 5.0; // Canonical per-frame distance × 10 (raw ~0.50)
 const SAKOE_CHIBA_RADIUS = 5;
+const COOLDOWN_MS = 1000;
+const DEBOUNCE_WINDOW_MS = 900;
+const STATIC_CLASSES = [
+  "1", "2", "4", "8",
+  "bad", "fine", "good", "hello", "how", "i", "morning", "no", "thank_you", "yes", "you",
+];
+const VARIATIONS_PER_CLASS = 10;
 
 interface GestureVariation {
   filename: string;
-  sequence: Float32Array[];
+  sequence: CanonicalFrame[];
 }
 
 interface GestureTemplateClass {
@@ -26,25 +43,48 @@ interface GestureTemplateClass {
   variations: GestureVariation[];
 }
 
+interface BufferedFrame {
+  canonical: CanonicalFrame;
+  timestamp: number;
+}
+
 // ─── State ───────────────────────────────────────────────────────────
 let templateClasses: Record<string, GestureTemplateClass> = {};
 let threshold = DEFAULT_THRESHOLD;
 let lastRecognitionTime = 0;
-const COOLDOWN_MS = 1000;
+let pendingCandidate: string | null = null;
+let pendingCandidateCount = 0;
+let pendingCandidateAt = 0;
 
-// ─── Ring Buffer (O(1) push, no shift/copy) ──────────────────────────
-const ringBuffer: Float32Array[] = new Array(BUFFER_SIZE);
+// ─── Timestamped Ring Buffer ─────────────────────────────────────────
+const ringBuffer: Array<BufferedFrame | undefined> = new Array(BUFFER_SIZE);
 let ringHead = 0;
 let ringCount = 0;
 
-// ─── Pre-allocated Snapshot (zero-alloc matchGesture) ────────────────
-const snapshotBuffer: Float32Array[] = new Array(BUFFER_SIZE);
-let snapshotLen = 0;
+const snapshotBuffer: BufferedFrame[] = new Array(BUFFER_SIZE);
 
 // ─── Pre-allocated DTW Cost Matrix ───────────────────────────────────
-const MAX_SEQ_LEN = BUFFER_SIZE + 1;
+const MAX_SEQ_LEN = RESAMPLED_LEN + 1;
 let dtwPrevRow = new Float64Array(MAX_SEQ_LEN + 1);
 let dtwCurrRow = new Float64Array(MAX_SEQ_LEN + 1);
+
+// Candidate time windows in ms (0.8x, 1.0x, 1.2x of 40@30fps = 1333ms) × slight end shifts
+const WINDOW_SPECS: Array<{ durationMs: number; endLagMs: number }> = [
+  { durationMs: 1333, endLagMs: 0 },
+  { durationMs: 1067, endLagMs: 0 },
+  { durationMs: 1600, endLagMs: 0 },
+  { durationMs: 1333, endLagMs: 220 },
+  { durationMs: 1067, endLagMs: 220 },
+];
+
+// Pre-allocated resampled sequences (zero GC per match)
+const resampledPool: CanonicalFrame[][] = WINDOW_SPECS.map(() =>
+  Array.from({ length: RESAMPLED_LEN }, () => ({
+    vec: new Float32Array(CANONICAL_DIM),
+    hasL: false,
+    hasR: false,
+  }))
+);
 
 function parseNpy(buffer: ArrayBuffer): Float32Array[] {
   const view = new DataView(buffer);
@@ -57,16 +97,8 @@ function parseNpy(buffer: ArrayBuffer): Float32Array[] {
   }
 
   const majorVersion = view.getUint8(6);
-  let headerLen: number;
-  let dataOffset: number;
-
-  if (majorVersion === 1) {
-    headerLen = view.getUint16(8, true);
-    dataOffset = 10 + headerLen;
-  } else {
-    headerLen = view.getUint32(8, true);
-    dataOffset = 12 + headerLen;
-  }
+  const headerLen = majorVersion === 1 ? view.getUint16(8, true) : view.getUint32(8, true);
+  const dataOffset = (majorVersion === 1 ? 10 : 12) + headerLen;
 
   const headerBytes = new Uint8Array(buffer, majorVersion === 1 ? 10 : 12, headerLen);
   const headerStr = new TextDecoder().decode(headerBytes);
@@ -74,7 +106,7 @@ function parseNpy(buffer: ArrayBuffer): Float32Array[] {
   const shapeMatch = headerStr.match(/shape['"]\s*:\s*\(([^)]+)\)/);
   if (!shapeMatch) throw new Error("Could not parse shape from .npy header");
 
-  const shapeParts = shapeMatch[1].split(",").map(s => parseInt(s.trim())).filter(n => !isNaN(n));
+  const shapeParts = shapeMatch[1].split(",").map((s) => parseInt(s.trim())).filter((n) => !isNaN(n));
   const numRows = shapeParts[0] || 0;
   const numCols = shapeParts.length > 1 ? shapeParts[1] : FEATURE_DIM;
 
@@ -82,53 +114,150 @@ function parseNpy(buffer: ArrayBuffer): Float32Array[] {
     throw new Error(`Expected ${FEATURE_DIM} features per frame, got ${numCols}`);
   }
 
-  const floatData = new Float32Array(buffer, dataOffset);
+  const floatData = new Float32Array(buffer, dataOffset, numRows * FEATURE_DIM);
   const frames: Float32Array[] = new Array(numRows);
-
   for (let i = 0; i < numRows; i++) {
     frames[i] = floatData.slice(i * FEATURE_DIM, (i + 1) * FEATURE_DIM);
   }
-
   return frames;
 }
 
-function euclideanDistance(a: Float32Array, b: Float32Array): number {
-  let sum0 = 0, sum1 = 0, sum2 = 0, sum3 = 0;
-  const len = a.length;
-  const blockEnd = len - (len % 4);
+function parseClassName(filename: string): string {
+  const base = filename.replace(/^reference_/, "").replace(/\.npy$/, "");
+  const match = base.match(/^(.+?)_\d+$/);
+  return match ? match[1] : base;
+}
 
-  let i = 0;
-  for (; i < blockEnd; i += 4) {
-    const d0 = a[i] - b[i];
-    const d1 = a[i + 1] - b[i + 1];
-    const d2 = a[i + 2] - b[i + 2];
-    const d3 = a[i + 3] - b[i + 3];
-    sum0 += d0 * d0;
-    sum1 += d1 * d1;
-    sum2 += d2 * d2;
-    sum3 += d3 * d3;
+function resampleSequence(
+  frames: CanonicalFrame[],
+  targetLen: number
+): CanonicalFrame[] {
+  if (frames.length === targetLen) return frames;
+  if (frames.length === 0) return [];
+  const out: CanonicalFrame[] = new Array(targetLen);
+  for (let i = 0; i < targetLen; i++) {
+    const pos = targetLen === 1 ? 0 : (i / (targetLen - 1)) * (frames.length - 1);
+    const idx0 = Math.floor(pos);
+    const idx1 = Math.min(frames.length - 1, idx0 + 1);
+    const alpha = pos - idx0;
+    const dst: CanonicalFrame = {
+      vec: new Float32Array(CANONICAL_DIM),
+      hasL: false,
+      hasR: false,
+    };
+    interpolateCanonical(frames[idx0], frames[idx1], alpha, dst);
+    out[i] = dst;
+  }
+  return out;
+}
+
+function interpolateCanonical(
+  a: CanonicalFrame,
+  b: CanonicalFrame,
+  alpha: number,
+  dst: CanonicalFrame
+): void {
+  const inv = 1 - alpha;
+  // Arms [0..11] and inter-hand [96..98]
+  for (let i = 0; i < 12; i++) {
+    dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
+  }
+  for (let i = 96; i < 99; i++) {
+    dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
   }
 
-  for (; i < len; i++) {
-    const d = a[i] - b[i];
-    sum0 += d * d;
+  // Never interpolate between a detected hand and zeros
+  if (a.hasL && b.hasL) {
+    dst.hasL = true;
+    for (let i = 12; i < 54; i++) {
+      dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
+    }
+  } else if (a.hasL && alpha < 0.5) {
+    dst.hasL = true;
+    dst.vec.set(a.vec.subarray(12, 54), 12);
+  } else if (b.hasL && alpha >= 0.5) {
+    dst.hasL = true;
+    dst.vec.set(b.vec.subarray(12, 54), 12);
+  } else {
+    dst.hasL = false;
+    dst.vec.fill(0, 12, 54);
   }
 
-  // Use proper Euclidean distance (with sqrt) to match the Python fastdtw
-  // pipeline which uses scipy.spatial.distance.euclidean.
-  // Without sqrt, accumulated DTW costs are on a completely different scale
-  // than the threshold (30.0), causing all classes to produce similar scores.
-  return Math.sqrt(sum0 + sum1 + sum2 + sum3);
+  if (a.hasR && b.hasR) {
+    dst.hasR = true;
+    for (let i = 54; i < 96; i++) {
+      dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
+    }
+  } else if (a.hasR && alpha < 0.5) {
+    dst.hasR = true;
+    dst.vec.set(a.vec.subarray(54, 96), 54);
+  } else if (b.hasR && alpha >= 0.5) {
+    dst.hasR = true;
+    dst.vec.set(b.vec.subarray(54, 96), 54);
+  } else {
+    dst.hasR = false;
+    dst.vec.fill(0, 54, 96);
+  }
+}
+
+function fillSnapshot(): number {
+  if (ringCount < BUFFER_SIZE) {
+    for (let i = 0; i < ringCount; i++) {
+      snapshotBuffer[i] = ringBuffer[i]!;
+    }
+    return ringCount;
+  }
+  for (let i = 0; i < BUFFER_SIZE; i++) {
+    snapshotBuffer[i] = ringBuffer[(ringHead + i) % BUFFER_SIZE]!;
+  }
+  return BUFFER_SIZE;
+}
+
+/**
+ * Resample live timestamped frames cleanly across [startTime, endTime] into `outSeq`.
+ * Adapts to any live camera frame rate without distortion.
+ */
+function buildResampledWindow(
+  snapLen: number,
+  durationMs: number,
+  endLagMs: number,
+  outSeq: CanonicalFrame[]
+): boolean {
+  const latestT = snapshotBuffer[snapLen - 1].timestamp;
+  const oldestT = snapshotBuffer[0].timestamp;
+  const endT = latestT - endLagMs;
+  const startT = endT - durationMs;
+
+  if (endT - oldestT < durationMs * 0.65) {
+    return false;
+  }
+
+  const effectiveStart = Math.max(oldestT, startT);
+  let cursor = 0;
+
+  for (let i = 0; i < RESAMPLED_LEN; i++) {
+    const targetT = effectiveStart + (i / (RESAMPLED_LEN - 1)) * (endT - effectiveStart);
+
+    while (cursor + 1 < snapLen && snapshotBuffer[cursor + 1].timestamp < targetT) {
+      cursor++;
+    }
+
+    const f0 = snapshotBuffer[cursor];
+    const f1 = cursor + 1 < snapLen ? snapshotBuffer[cursor + 1] : f0;
+    const dt = f1.timestamp - f0.timestamp;
+    const alpha = dt > 0.5 ? Math.max(0, Math.min(1, (targetT - f0.timestamp) / dt)) : 0;
+    interpolateCanonical(f0.canonical, f1.canonical, alpha, outSeq[i]);
+  }
+
+  return true;
 }
 
 function dtwDistance(
-  seq1: Float32Array[],
-  seq2: Float32Array[],
-  maxCost: number = Infinity,
-  seq1Start: number = 0,
-  seq1Len: number = seq1.length
+  seq1: CanonicalFrame[],
+  seq2: CanonicalFrame[],
+  maxCost: number = Infinity
 ): number {
-  const n = seq1Len;
+  const n = seq1.length;
   const m = seq2.length;
   const r = SAKOE_CHIBA_RADIUS;
 
@@ -142,27 +271,15 @@ function dtwDistance(
 
   for (let i = 1; i <= n; i++) {
     dtwCurrRow.fill(Infinity, 0, m + 1);
-
-    // Scale the Sakoe-Chiba band correctly to ensure path continuity
-    // (guarantees jStart=1 when i=1, and overlapping bounds for steep slopes)
-    const jStart = Math.max(1, Math.floor((i - 1) * m / n) + 1 - r);
-    const jEnd = Math.min(m, Math.ceil(i * m / n) + r);
-
+    const jStart = Math.max(1, Math.floor(((i - 1) * m) / n) + 1 - r);
+    const jEnd = Math.min(m, Math.ceil((i * m) / n) + r);
     let minRowCost = Infinity;
 
     for (let j = jStart; j <= jEnd; j++) {
-      // Euclidean distance — matches Python fastdtw(dist=euclidean)
-      const cost = euclideanDistance(seq1[seq1Start + i - 1], seq2[j - 1]);
-
-      dtwCurrRow[j] = cost + Math.min(
-        dtwPrevRow[j],
-        dtwCurrRow[j - 1],
-        dtwPrevRow[j - 1]
-      );
-
-      if (dtwCurrRow[j] < minRowCost) {
-        minRowCost = dtwCurrRow[j];
-      }
+      const cost = canonicalFrameDistance(seq1[i - 1], seq2[j - 1]);
+      const cell = cost + Math.min(dtwPrevRow[j], dtwCurrRow[j - 1], dtwPrevRow[j - 1]);
+      dtwCurrRow[j] = cell;
+      if (cell < minRowCost) minRowCost = cell;
     }
 
     if (minRowCost > maxCost) {
@@ -177,25 +294,6 @@ function dtwDistance(
   return dtwPrevRow[m];
 }
 
-/**
- * Fill the pre-allocated snapshot buffer from the ring buffer.
- * Returns the number of valid frames (avoids per-match array allocation).
- */
-function fillSnapshot(): number {
-  if (ringCount < BUFFER_SIZE) {
-    for (let i = 0; i < ringCount; i++) {
-      snapshotBuffer[i] = ringBuffer[i];
-    }
-    snapshotLen = ringCount;
-  } else {
-    for (let i = 0; i < BUFFER_SIZE; i++) {
-      snapshotBuffer[i] = ringBuffer[(ringHead + i) % BUFFER_SIZE];
-    }
-    snapshotLen = BUFFER_SIZE;
-  }
-  return snapshotLen;
-}
-
 function matchGesture() {
   const result = {
     gesture: null as string | null,
@@ -205,7 +303,7 @@ function matchGesture() {
     bufferFill: ringCount,
   };
 
-  if (ringCount < 8 || Object.keys(templateClasses).length === 0) {
+  if (ringCount < 10 || Object.keys(templateClasses).length === 0) {
     return result;
   }
 
@@ -214,101 +312,252 @@ function matchGesture() {
     return result;
   }
 
-  const seqLen = fillSnapshot();
+  const snapLen = fillSnapshot();
+  const totalSpanMs = snapshotBuffer[snapLen - 1].timestamp - snapshotBuffer[0].timestamp;
+  if (totalSpanMs < 550) {
+    return result;
+  }
+
+  // Build valid resampled windows once for all templates
+  const activeWindows: CanonicalFrame[][] = [];
+  for (let w = 0; w < WINDOW_SPECS.length; w++) {
+    const spec = WINDOW_SPECS[w];
+    if (buildResampledWindow(snapLen, spec.durationMs, spec.endLagMs, resampledPool[w])) {
+      activeWindows.push(resampledPool[w]);
+    }
+  }
+  if (activeWindows.length === 0) {
+    // Fallback if buffer is still filling (< ~700ms): resample whole span to 40
+    const whole = resampleSequence(
+      snapshotBuffer.slice(0, snapLen).map((f) => f.canonical),
+      RESAMPLED_LEN
+    );
+    activeWindows.push(whole);
+  }
 
   let bestGesture: string | null = null;
   let minDistance = Infinity;
+  let secondBestDistance = Infinity;
 
   for (const [className, templateClass] of Object.entries(templateClasses)) {
-    let bestVariationDist = Infinity;
+    let bestClassDist = Infinity;
 
     for (const variation of templateClass.variations) {
-      const tempLen = variation.sequence.length;
+      const tempSeq = variation.sequence;
+      const len = tempSeq.length;
 
-      // Try 1.0× first — produces tighter early-prune maxCost for subsequent scales
-      const lengthsToTry = [
-        tempLen,
-        Math.floor(tempLen * 0.8),
-        Math.floor(tempLen * 1.2),
-      ];
+      for (let w = 0; w < activeWindows.length; w++) {
+        const maxRawCost = (bestClassDist / 10.0) * Math.max(RESAMPLED_LEN, len);
+        const rawDist = dtwDistance(activeWindows[w], tempSeq, maxRawCost);
+        if (rawDist === Infinity) continue;
 
-      let baseRawDist = Infinity;
-
-      for (let i = 0; i < lengthsToTry.length; i++) {
-        const sliceLen = lengthsToTry[i];
-        if (seqLen < sliceLen) {
-          continue;
-        }
-
-        // Early rejection for extreme outliers
-        if (i > 0 && baseRawDist !== Infinity) {
-          const baseNormDist = (baseRawDist / tempLen) * 30.0;
-          if (baseNormDist > threshold * 2.0) {
-            break; // Skip 0.8x and 1.2x if 1.0x is completely off
-          }
-        }
-
-        // Sliding Window: slide backwards up to 8 frames (~0.5s leniency at 15fps)
-        const maxOffset = Math.min(8, seqLen - sliceLen);
-
-        for (let offset = 0; offset <= maxOffset; offset++) {
-          const startIndex = seqLen - sliceLen - offset;
-          const maxRawCost = (bestVariationDist / 30.0) * Math.max(sliceLen, tempLen);
-          const rawDist = dtwDistance(snapshotBuffer, variation.sequence, maxRawCost, startIndex, sliceLen);
-
-          if (offset === 0 && i === 0) {
-            baseRawDist = rawDist;
-          }
-
-          if (rawDist === Infinity) continue;
-
-          const normDist = (rawDist / Math.max(sliceLen, tempLen)) * 30.0;
-
-          if (normDist < bestVariationDist) {
-            bestVariationDist = normDist;
-          }
+        const normDist = (rawDist / Math.max(RESAMPLED_LEN, len)) * 10.0;
+        if (normDist < bestClassDist) {
+          bestClassDist = normDist;
         }
       }
     }
 
-    result.scores[className] = Math.round(bestVariationDist * 100) / 100;
+    result.scores[className] = Math.round(bestClassDist * 100) / 100;
 
-    if (bestVariationDist < minDistance) {
-      minDistance = bestVariationDist;
+    if (bestClassDist < minDistance) {
+      secondBestDistance = minDistance;
+      minDistance = bestClassDist;
       bestGesture = className;
+    } else if (bestClassDist < secondBestDistance) {
+      secondBestDistance = bestClassDist;
     }
   }
 
   result.distance = minDistance;
 
-  // Diagnostic: log top match distance every ~5 seconds (sampled)
-  if (Math.random() < 0.1 && bestGesture !== null) {
-    console.log(`[DTW Worker] Top match: "${bestGesture}" dist=${minDistance.toFixed(2)} threshold=${threshold} buffer=${seqLen}`);
-  }
-
   if (bestGesture !== null && minDistance < threshold) {
-    // Exponential decay confidence: gives meaningful separation between
-    // good matches (dist 3-10 → conf 70-95%) and noise (dist 20+ → conf <40%).
-    // Calibrated for proper Euclidean distance scale matching Python fastdtw.
-    const calculatedConfidence = Math.max(
-      0,
-      Math.min(100, Math.round(100 * Math.exp(-minDistance / (threshold * 0.3))))
-    );
+    const margin =
+      Number.isFinite(secondBestDistance) && minDistance > 0.01
+        ? secondBestDistance / minDistance
+        : 2.0;
 
-    // Confidence gate: 55+ requires dist ≤ ~5.4 at threshold=30.
-    // Same-class DTW with proper Euclidean: ~3-10, cross-class: ~15-25+.
-    if (calculatedConfidence >= 55) {
+    // Stretched exponential calibration + class-separation margin adjustment
+    const scale = threshold * 0.84;
+    const baseConf = 100 * Math.exp(-Math.pow(minDistance / scale, 1.5));
+    const marginAdj = Math.max(-14, Math.min(10, (margin - 1.2) * 18));
+    const calculatedConfidence = Math.max(0, Math.min(100, Math.round(baseConf + marginAdj)));
+
+    const hasAcceptableMargin = !Number.isFinite(secondBestDistance) || margin >= 1.12;
+    if (calculatedConfidence >= 58 && hasAcceptableMargin) {
+      // Immediate confirmation when very confident and clearly separated; otherwise 2-hit debounce
+      const fastTrack = calculatedConfidence >= 86 && margin >= 1.45;
+      if (!fastTrack) {
+        if (
+          pendingCandidate === bestGesture &&
+          now - pendingCandidateAt <= DEBOUNCE_WINDOW_MS
+        ) {
+          pendingCandidateCount++;
+        } else {
+          pendingCandidate = bestGesture;
+          pendingCandidateCount = 1;
+        }
+        pendingCandidateAt = now;
+
+        if (pendingCandidateCount < 2) {
+          return result;
+        }
+      }
+
+      pendingCandidate = null;
+      pendingCandidateCount = 0;
       result.gesture = bestGesture;
       result.confidence = calculatedConfidence;
       lastRecognitionTime = now;
-      console.log(`[DTW Worker] ✅ RECOGNIZED: "${bestGesture}" dist=${minDistance.toFixed(2)} conf=${calculatedConfidence}%`);
-    } else if (calculatedConfidence >= 30) {
-      // Near-miss logging to help tune threshold
-      console.log(`[DTW Worker] Near-miss: "${bestGesture}" dist=${minDistance.toFixed(2)} conf=${calculatedConfidence}% (needs ≥55)`);
+      console.log(
+        `[DTW Worker] ✅ RECOGNIZED: "${bestGesture}" dist=${minDistance.toFixed(2)} margin=${margin.toFixed(2)}x conf=${calculatedConfidence}%`
+      );
+    } else {
+      pendingCandidate = null;
+      pendingCandidateCount = 0;
     }
+  } else {
+    pendingCandidate = null;
+    pendingCandidateCount = 0;
   }
 
   return result;
+}
+
+async function fetchTemplateBuffer(
+  filename: string,
+  baseUrl: string,
+  preferApi: boolean
+): Promise<ArrayBuffer | null> {
+  const apiUrls = [
+    baseUrl ? `${baseUrl}/api/templates/${filename}` : null,
+    `/api/templates/${filename}`,
+  ].filter(Boolean) as string[];
+  const staticUrls = [
+    baseUrl ? `${baseUrl}/templates/${filename}` : null,
+    `/templates/${filename}`,
+  ].filter(Boolean) as string[];
+
+  const urlsToTry = preferApi ? [...apiUrls, ...staticUrls] : [...staticUrls, ...apiUrls];
+  for (const url of urlsToTry) {
+    try {
+      const attempt = await fetch(url);
+      if (attempt.ok) {
+        return await attempt.arrayBuffer();
+      }
+    } catch {
+      // Try next URL
+    }
+  }
+  return null;
+}
+
+async function loadAllTemplates(apiBase: string): Promise<string[]> {
+  let baseUrl = "";
+  if (apiBase && apiBase.length > 0) {
+    baseUrl = apiBase;
+  } else {
+    try {
+      baseUrl = new URL(".", self.location.href).origin;
+    } catch {
+      baseUrl = self.location.origin || "";
+    }
+  }
+
+  // 1. Static bundled manifest
+  const staticFiles = new Set<string>();
+  for (const cls of STATIC_CLASSES) {
+    for (let v = 1; v <= VARIATIONS_PER_CLASS; v++) {
+      staticFiles.add(`reference_${cls}_${String(v).padStart(2, "0")}.npy`);
+    }
+  }
+
+  // 2. Dynamic backend template discovery (picks up newly created gestures & overrides)
+  const apiFiles = new Set<string>();
+  const listUrls = [
+    baseUrl ? `${baseUrl}/api/templates` : null,
+    "/api/templates",
+  ].filter(Boolean) as string[];
+
+  for (const listUrl of listUrls) {
+    try {
+      const res = await fetch(listUrl);
+      if (res.ok) {
+        const contentType = res.headers.get("content-type") || "";
+        if (contentType.includes("application/json")) {
+          const files = (await res.json()) as unknown;
+          if (Array.isArray(files)) {
+            for (const f of files) {
+              if (typeof f === "string" && f.endsWith(".npy")) {
+                apiFiles.add(f);
+              }
+            }
+            break;
+          }
+        }
+      }
+    } catch {
+      // Express / serverless API absent (e.g. offline APK) — continue cleanly
+    }
+  }
+
+  // 3. Browser IndexedDB custom gestures (offline APK & immediate client saves)
+  const idbMap = new Map<string, ArrayBuffer>();
+  const idbRecords = await listCustomTemplates();
+  for (const rec of idbRecords) {
+    if (rec.filename.endsWith(".npy")) {
+      idbMap.set(rec.filename, rec.data);
+    }
+  }
+
+  const allFilenames = Array.from(new Set([...staticFiles, ...apiFiles, ...idbMap.keys()]));
+  const loadedClasses: Record<string, GestureTemplateClass> = {};
+  let successCount = 0;
+  let failCount = 0;
+
+  const parsedEntries = await Promise.all(
+    allFilenames.map(async (filename) => {
+      try {
+        const buffer =
+          idbMap.get(filename) ??
+          (await fetchTemplateBuffer(filename, baseUrl, apiFiles.has(filename)));
+        if (!buffer) {
+          failCount++;
+          return null;
+        }
+
+        const rawFrames = parseNpy(buffer);
+        const canonicalSeq = resampleSequence(
+          rawFrames.map((fr) => canonicalize106Frame(fr, LEGACY_ASPECT_RATIO)),
+          RESAMPLED_LEN
+        );
+        successCount++;
+        return {
+          className: parseClassName(filename),
+          variation: { filename, sequence: canonicalSeq },
+        };
+      } catch (err) {
+        console.warn(`[DTW Worker] Failed loading template ${filename}:`, err);
+        failCount++;
+        return null;
+      }
+    })
+  );
+
+  for (const entry of parsedEntries) {
+    if (!entry) continue;
+    if (!loadedClasses[entry.className]) {
+      loadedClasses[entry.className] = { name: entry.className, variations: [] };
+    }
+    loadedClasses[entry.className].variations.push(entry.variation);
+  }
+
+  templateClasses = loadedClasses;
+  const classNames = Object.keys(templateClasses).sort();
+  console.log(
+    `[DTW Worker] Loaded ${classNames.length} classes (${successCount} templates, ${idbMap.size} IndexedDB, ${apiFiles.size} API, ${failCount} missing)`
+  );
+  return classNames;
 }
 
 // ─── Worker Message Handler ──────────────────────────────────────────
@@ -316,131 +565,35 @@ self.onmessage = async (e: MessageEvent) => {
   const { type, payload, id } = e.data;
 
   try {
-    if (type === 'LOAD_TEMPLATES') {
-      const { apiBase } = payload;
+    if (type === "LOAD_TEMPLATES") {
+      const names = await loadAllTemplates(payload?.apiBase ?? "");
+      self.postMessage({ id, type: "LOAD_TEMPLATES_DONE", payload: names });
+    } else if (type === "PUSH_FRAME") {
+      const vec: Float32Array = payload instanceof Float32Array ? payload : payload.vec;
+      const timestamp: number =
+        payload instanceof Float32Array ? performance.now() : payload.timestamp;
 
-      // Derive a robust base URL:
-      // 1. Prefer explicit apiBase passed from main thread (most reliable)
-      // 2. Try deriving from worker script URL
-      // 3. Last resort: use self.location.origin (may be null/blob in ES module workers)
-      let baseUrl = '';
-      if (apiBase && apiBase.length > 0) {
-        baseUrl = apiBase;
-      } else {
-        try {
-          baseUrl = new URL('.', self.location.href).origin;
-        } catch {
-          baseUrl = self.location.origin || '';
-        }
-      }
-      console.log(`[DTW Worker] Resolved baseUrl: "${baseUrl}"`);
-
-      // ─── Static Template Manifest ─────────────────────────────────
-      // These .npy files live in public/templates/ and are bundled into
-      // the APK's dist/templates/. No Express server needed.
-      const GESTURE_CLASSES = ['1', '2', '4', '8', 'bad', 'fine', 'good', 'hello', 'how', 'i', 'morning', 'no', 'thank_you', 'yes', 'you'];
-      const VARIATIONS_PER_CLASS = 10;
-      const fileList: string[] = [];
-      for (const cls of GESTURE_CLASSES) {
-        for (let v = 1; v <= VARIATIONS_PER_CLASS; v++) {
-          fileList.push(`reference_${cls}_${String(v).padStart(2, '0')}.npy`);
-        }
-      }
-
-      const loadedClasses: Record<string, GestureTemplateClass> = {};
-      let fetchSuccessCount = 0;
-      let fetchFailCount = 0;
-
-      // Try multiple URL strategies for maximum compatibility:
-      // 1. Absolute URL with baseUrl (browser dev/production)
-      // 2. Relative /templates/ path (Capacitor APK serves at root)
-      // 3. /api/templates/ fallback (Express dev server)
-      const fetchPromises = fileList.map(async (filename) => {
-        try {
-          const urlsToTry = [
-            baseUrl ? `${baseUrl}/templates/${filename}` : null,
-            `/templates/${filename}`,
-            baseUrl ? `${baseUrl}/api/templates/${filename}` : null,
-            `/api/templates/${filename}`,
-          ].filter(Boolean) as string[];
-
-          let res: Response | null = null;
-          for (const url of urlsToTry) {
-            try {
-              const attempt = await fetch(url);
-              if (attempt.ok) {
-                res = attempt;
-                break;
-              }
-            } catch {
-              // Try next URL
-            }
-          }
-
-          if (!res || !res.ok) {
-            fetchFailCount++;
-            return null;
-          }
-
-          const arrayBuffer = await res.arrayBuffer();
-          const rawFrames = parseNpy(arrayBuffer);
-
-          // Use templates at original 30 FPS — must match the live buffer frame rate.
-          // Previous downsampling to 15 FPS (idx % 2 === 0) caused a 2× temporal
-          // mismatch: templates had 20 frames but live buffer had 40 for the same gesture.
-          const frames = rawFrames;
-
-          let name = filename.replace(/^reference_/, "").replace(/\.npy$/, "");
-          const match = name.match(/^(.+?)_\d+$/);
-          if (match) {
-            name = match[1];
-          }
-          fetchSuccessCount++;
-          return { className: name, variation: { filename, sequence: frames } };
-        } catch (err) {
-          fetchFailCount++;
-          return null;
-        }
-      });
-
-      const results = await Promise.all(fetchPromises);
-      for (const res of results) {
-        if (res) {
-          if (!loadedClasses[res.className]) {
-            loadedClasses[res.className] = { name: res.className, variations: [] };
-          }
-          loadedClasses[res.className].variations.push(res.variation);
-        }
-      }
-
-      templateClasses = loadedClasses;
-      const classCount = Object.keys(templateClasses).length;
-      console.log(`[DTW Worker] Loaded ${classCount} gesture classes, ${fetchSuccessCount} variations (${fetchFailCount} fetch failures)`);
-      if (classCount === 0) {
-        console.error(`[DTW Worker] ⚠️ ZERO templates loaded! Gesture recognition will NOT work. baseUrl was: "${baseUrl}". Tried fetching from /templates/ and /api/templates/.`);
-      }
-      self.postMessage({ id, type: 'LOAD_TEMPLATES_DONE', payload: Object.keys(templateClasses) });
-    }
-    else if (type === 'PUSH_FRAME') {
-      ringBuffer[ringHead] = payload; // Float32Array passed via message
+      ringBuffer[ringHead] = {
+        canonical: canonicalize106Frame(vec, LEGACY_ASPECT_RATIO),
+        timestamp,
+      };
       ringHead = (ringHead + 1) % BUFFER_SIZE;
       if (ringCount < BUFFER_SIZE) ringCount++;
-      self.postMessage({ id, type: 'PUSH_FRAME_DONE', payload: ringCount });
-    }
-    else if (type === 'MATCH_GESTURE') {
+      self.postMessage({ id, type: "PUSH_FRAME_DONE", payload: ringCount });
+    } else if (type === "MATCH_GESTURE") {
       const result = matchGesture();
-      self.postMessage({ id, type: 'MATCH_GESTURE_DONE', payload: result });
-    }
-    else if (type === 'CLEAR_BUFFER') {
+      self.postMessage({ id, type: "MATCH_GESTURE_DONE", payload: result });
+    } else if (type === "CLEAR_BUFFER") {
       ringHead = 0;
       ringCount = 0;
-      self.postMessage({ id, type: 'CLEAR_BUFFER_DONE' });
-    }
-    else if (type === 'SET_THRESHOLD') {
+      pendingCandidate = null;
+      pendingCandidateCount = 0;
+      self.postMessage({ id, type: "CLEAR_BUFFER_DONE" });
+    } else if (type === "SET_THRESHOLD") {
       threshold = payload;
-      self.postMessage({ id, type: 'SET_THRESHOLD_DONE' });
+      self.postMessage({ id, type: "SET_THRESHOLD_DONE" });
     }
   } catch (err: any) {
-    self.postMessage({ id, type: 'ERROR', payload: err.message });
+    self.postMessage({ id, type: "ERROR", payload: err.message });
   }
 };

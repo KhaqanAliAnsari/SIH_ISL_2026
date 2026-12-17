@@ -9,6 +9,9 @@ import VisionWorker from './visionWorker?worker';
 import {
   getWasmUrl,
   getModelUrl,
+  POSE_MODEL_FILENAME,
+  HAND_MODEL_FILENAME,
+  LEGACY_ASPECT_RATIO,
   type HolisticResult,
 } from './holisticLandmarker';
 
@@ -88,8 +91,8 @@ export async function initVisionWorker(): Promise<{ delegate: string }> {
   try {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     let wasmUrl = getWasmUrl();
-    let poseModelUrl = getModelUrl('pose_landmarker_lite.task');
-    let handModelUrl = getModelUrl('hand_landmarker.task');
+    let poseModelUrl = getModelUrl(POSE_MODEL_FILENAME);
+    let handModelUrl = getModelUrl(HAND_MODEL_FILENAME);
 
     if (origin && wasmUrl.startsWith('/')) wasmUrl = `${origin}${wasmUrl}`;
     if (origin && poseModelUrl.startsWith('/')) poseModelUrl = `${origin}${poseModelUrl}`;
@@ -112,7 +115,11 @@ export async function initVisionWorker(): Promise<{ delegate: string }> {
  * Detect pose and hands from a transferred ImageBitmap.
  * Transfers the ImageBitmap to the worker thread (zero-copy).
  */
-export function detectFrame(bitmap: ImageBitmap, timestamp: number): Promise<VisionResult> {
+export function detectFrame(
+  bitmap: ImageBitmap,
+  timestamp: number,
+  aspectRatio: number = LEGACY_ASPECT_RATIO
+): Promise<VisionResult> {
   if (!isReady && !isInitializing) {
     bitmap.close();
     return Promise.reject(new Error("Vision worker is not initialized"));
@@ -120,7 +127,7 @@ export function detectFrame(bitmap: ImageBitmap, timestamp: number): Promise<Vis
 
   return postToWorker<VisionResult>(
     'DETECT_FRAME',
-    { bitmap, timestamp },
+    { bitmap, timestamp, aspectRatio },
     [bitmap]
   );
 }

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { encodeNpy } from "../lib/dtwEngine";
+import { saveCustomTemplate } from "../lib/templateStore";
 import { Camera, X, CheckCircle2 } from "lucide-react";
 import { LiquidGlassButton } from "quick-liquid/react";
 import { LiquidModal } from "./LiquidModal";
@@ -8,6 +9,7 @@ interface TemplateRecorderModalProps {
   isOpen: boolean;
   onClose: () => void;
   registerFrameHandler: (handler: ((frame: Float32Array) => void) | null) => void;
+  onTemplatesSaved?: () => void;
 }
 
 const TEMPLATES_PER_CLASS = 10;
@@ -18,6 +20,7 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
   isOpen,
   onClose,
   registerFrameHandler,
+  onTemplatesSaved,
 }) => {
   const [gestureName, setGestureName] = useState("");
   const [state, setState] = useState<'IDLE' | 'COUNTDOWN' | 'RECORDING' | 'SAVED' | 'DONE'>('IDLE');
@@ -25,6 +28,7 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
   const [countdown, setCountdown] = useState(0);
   const [frameCount, setFrameCount] = useState(0);
   const [lastSavedFile, setLastSavedFile] = useState("");
+  const [saveTargetNote, setSaveTargetNote] = useState("");
 
   const framesRef = useRef<Float32Array[]>([]);
   const stateRef = useRef(state);
@@ -32,6 +36,7 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
   const recordedCountRef = useRef(0);
   // BUG 2 FIX: Synchronous guard to prevent frames from arriving after MAX_FRAMES hit
   const savingRef = useRef(false);
+  const savedAnyInSessionRef = useRef(false);
   // BUG 3 FIX: Separate refs for the countdown interval and the delay timeout
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const delayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -57,18 +62,23 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
         clearTimeout(delayTimerRef.current);
         delayTimerRef.current = null;
       }
+      if (savedAnyInSessionRef.current) {
+        savedAnyInSessionRef.current = false;
+        onTemplatesSaved?.();
+      }
       // Reset all state
       setState('IDLE');
       setRecordedCount(0);
       setFrameCount(0);
       setCountdown(0);
       setLastSavedFile("");
+      setSaveTargetNote("");
       framesRef.current = [];
       savingRef.current = false;
       // Detach frame handler
       registerFrameHandler(null);
     }
-  }, [isOpen, registerFrameHandler]);
+  }, [isOpen, registerFrameHandler, onTemplatesSaved]);
 
   // Handle incoming frames from VideoPanel
   useEffect(() => {
@@ -117,22 +127,41 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
       // BUG 1 FIX: Read from ref instead of stale closure variable
       const currentCount = recordedCountRef.current;
       const num = (currentCount + 1).toString().padStart(2, "0");
-      const filename = `reference_${gestureName.toLowerCase().replace(/ /g, "_")}_${num}.npy`;
-      
-      const npyData = encodeNpy(framesToSave);
-      
-      const res = await fetch(`/api/templates/${filename}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: npyData,
-      });
+      const safeName = gestureName.trim().toLowerCase().replace(/\s+/g, "_");
+      const filename = `reference_${safeName}_${num}.npy`;
 
-      if (res.ok) {
+      const npyData = encodeNpy(framesToSave);
+
+      // Persist in IndexedDB (offline APK / static hosting) AND sync to Express API when available
+      let savedLocal = false;
+      try {
+        await saveCustomTemplate(filename, npyData);
+        savedLocal = true;
+      } catch (idbErr) {
+        console.warn("[TemplateRecorder] IndexedDB save unavailable:", idbErr);
+      }
+
+      let savedRemote = false;
+      try {
+        const res = await fetch(`/api/templates/${filename}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: npyData,
+        });
+        savedRemote = res.ok;
+      } catch {
+        // Express backend may be unavailable in static/APK mode
+      }
+
+      if (savedLocal || savedRemote) {
+        savedAnyInSessionRef.current = true;
         setLastSavedFile(filename);
+        setSaveTargetNote(savedRemote && savedLocal ? "Saved to server & device" : savedRemote ? "Saved to server" : "Saved locally on device");
         setRecordedCount((prev) => {
           const next = prev + 1;
           if (next >= TEMPLATES_PER_CLASS) {
             setState('DONE');
+            onTemplatesSaved?.();
           } else {
             // BUG 3 FIX: Use delayTimerRef (setTimeout) — cleared with clearTimeout
             delayTimerRef.current = setTimeout(() => {
@@ -143,7 +172,7 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
           return next;
         });
       } else {
-        console.error("Failed to save template");
+        console.error("Failed to save template locally and remotely");
         setState('IDLE');
       }
     } catch (err) {
@@ -274,6 +303,9 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
             <div className="text-center">
               <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto mb-1" />
               <div className="text-emerald-300 text-xs font-mono">Saved {lastSavedFile}</div>
+              {saveTargetNote && (
+                <div className="text-zinc-400 text-[10px] font-mono mt-0.5">{saveTargetNote}</div>
+              )}
             </div>
           )}
 
@@ -281,7 +313,7 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
             <div className="text-center">
               <CheckCircle2 className="w-8 h-8 text-sky-400 mx-auto mb-1" />
               <div className="text-sky-300 text-sm font-bold">
-                All {TEMPLATES_PER_CLASS} Variations Saved!
+                All {TEMPLATES_PER_CLASS} Variations Saved &amp; Loaded!
               </div>
             </div>
           )}

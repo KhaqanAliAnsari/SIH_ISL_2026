@@ -21,6 +21,7 @@ import {
   closeMainThreadLandmarker,
   HAND_CONNECTIONS,
   POSE_UPPER_BODY_CONNECTIONS,
+  LEGACY_ASPECT_RATIO,
   type HolisticResult,
 } from "../lib/holisticLandmarker";
 import {
@@ -29,6 +30,7 @@ import {
   closeVisionWorker,
 } from "../lib/visionEngine";
 import {
+  BUFFER_SIZE,
   loadTemplates,
   pushFrame,
   matchGesture,
@@ -114,11 +116,10 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
   const handVisibleRef = useRef(false);
   const bufferFillRef = useRef(0);
   const lastUiFlushRef = useRef(0);
-  const dtwCooldown = useRef(0);
+  const dtwCooldownUntilRef = useRef(0);
   const dtwEvalCounter = useRef(0);
-  const debounceGestureRef = useRef<string | null>(null);
-  const debounceCountRef = useRef(0);
   const recorderFrameHandlerRef = useRef<((frame: Float32Array) => void) | null>(null);
+  const [templateVersion, setTemplateVersion] = useState(0);
 
   // Stable refs for rAF loop — prevents useEffect restart on callback identity changes
   const drawLandmarksRef = useRef<(ctx: CanvasRenderingContext2D, result: HolisticResult, w: number, h: number) => void>(() => { });
@@ -164,16 +165,21 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
     setModelLoading(false);
   }, [modelReady, modelLoading]);
 
-  const initTemplates = useCallback(async () => {
-    if (templatesLoaded) return;
+  const reloadTemplates = useCallback(async () => {
     try {
       const loaded = await loadTemplates();
       setTemplatesLoaded(loaded.length > 0);
-      console.log(`[VideoPanel] Loaded ${loaded.length} DTW templates: ${getTemplateNames().join(", ")}`);
+      setTemplateVersion((v) => v + 1);
+      console.log(`[VideoPanel] Loaded ${loaded.length} DTW classes: ${getTemplateNames().join(", ")}`);
     } catch (err) {
       console.error("[VideoPanel] Failed to load templates:", err);
     }
-  }, [templatesLoaded]);
+  }, []);
+
+  const initTemplates = useCallback(async () => {
+    if (templatesLoaded) return;
+    await reloadTemplates();
+  }, [templatesLoaded, reloadTemplates]);
 
   const toggleWebcam = async () => {
     if (!useWebcam) {
@@ -421,121 +427,81 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         return;
       }
 
+      const handleDetectedFrame = (
+        result: HolisticResult,
+        featureVec: Float32Array,
+        frameTime: number
+      ) => {
+        const detected = isBodyDetected(featureVec);
+
+        lastResultRef.current = result;
+        lastFeatureVecRef.current = featureVec;
+        handVisibleRef.current = detected;
+
+        if (recorderFrameHandlerRef.current && featureVec) {
+          recorderFrameHandlerRef.current(featureVec);
+        }
+
+        if (detected) {
+          drawLandmarksRef.current(ctx, result, canvas.width, canvas.height);
+        } else {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+
+        if (detected && frameTime >= dtwCooldownUntilRef.current) {
+          pushFrame(featureVec, frameTime).then(fill => {
+            bufferFillRef.current = fill;
+          });
+
+          dtwEvalCounter.current++;
+          if (dtwEvalCounter.current % 4 === 0 && !isMatchingRef.current) {
+            isMatchingRef.current = true;
+            matchGesture().then(match => {
+              isMatchingRef.current = false;
+              if (match.gesture) {
+                setLastMatch(match);
+                dtwCooldownUntilRef.current = performance.now() + 1000;
+                clearBuffer();
+                onGestureRecognizedRef.current?.(match.gesture, match.distance, match.confidence);
+              }
+            }).catch(err => {
+              console.error("Worker match failed:", err);
+              isMatchingRef.current = false;
+            });
+          }
+        } else {
+          bufferFillRef.current = getBufferFill();
+        }
+      };
+
       if (video.currentTime !== lastVideoTimeRef.current) {
+        const frameTime = performance.now();
+        const aspectRatio =
+          video.videoWidth && video.videoHeight
+            ? video.videoWidth / video.videoHeight
+            : LEGACY_ASPECT_RATIO;
+
         if (modelModeRef.current === "main") {
           lastVideoTimeRef.current = video.currentTime;
-          const result = detectMainThread(video, performance.now());
-          const featureVec = extractHolisticFeatureVector(result);
-          const detected = isBodyDetected(featureVec);
-
-          lastResultRef.current = result;
-          lastFeatureVecRef.current = featureVec;
-          handVisibleRef.current = detected;
-
-          if (recorderFrameHandlerRef.current && featureVec) {
-            recorderFrameHandlerRef.current(featureVec);
-          }
-
-          if (detected) {
-            drawLandmarksRef.current(ctx, result, canvas.width, canvas.height);
-          } else {
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-          }
-
-          if (dtwCooldown.current > 0) dtwCooldown.current--;
-
-          if (detected && dtwCooldown.current === 0) {
-            pushFrame(featureVec).then(fill => {
-              bufferFillRef.current = fill;
-            });
-
-            dtwEvalCounter.current++;
-            
-            if (dtwEvalCounter.current % 4 === 0 && !isMatchingRef.current) {
-              isMatchingRef.current = true;
-              matchGesture().then(match => {
-                isMatchingRef.current = false;
-                if (match.gesture) {
-                  setLastMatch(match);
-                  dtwCooldown.current = 30;
-                  debounceGestureRef.current = null;
-                  debounceCountRef.current = 0;
-                  clearBuffer();
-                  onGestureRecognizedRef.current?.(match.gesture, match.distance, match.confidence);
-                }
-              }).catch(err => {
-                console.error("Worker match failed:", err);
-                isMatchingRef.current = false;
-              });
-            }
-          } else {
-            bufferFillRef.current = getBufferFill();
-          }
+          const result = detectMainThread(video, frameTime);
+          const featureVec = extractHolisticFeatureVector(result, aspectRatio);
+          handleDetectedFrame(result, featureVec, frameTime);
         } else if (!isDetectingRef.current) {
           lastVideoTimeRef.current = video.currentTime;
           isDetectingRef.current = true;
 
-          const t0 = performance.now();
           createImageBitmap(video)
-            .then(bitmap => detectFrame(bitmap, performance.now()))
+            .then(bitmap => detectFrame(bitmap, frameTime, aspectRatio))
             .then(visionResult => {
               isDetectingRef.current = false;
               if (!isRunningRef.current) return;
               consecutiveWorkerErrorsRef.current = 0;
 
-              const { result, featureVec } = visionResult;
-              const detected = isBodyDetected(featureVec);
-
-              lastResultRef.current = result;
-              lastFeatureVecRef.current = featureVec;
-              handVisibleRef.current = detected;
-
-              // Dispatch frame to template recorder if active
-              if (recorderFrameHandlerRef.current && featureVec) {
-                recorderFrameHandlerRef.current(featureVec);
-              }
-
-              // Render landmarks immediately onto canvas (zero UI block)
-              if (detected) {
-                drawLandmarksRef.current(ctx, result, canvas.width, canvas.height);
-              } else {
-                ctx.clearRect(0, 0, canvas.width, canvas.height);
-              }
-
-              // Push to DTW buffer and match gestures via Web Worker
-              if (dtwCooldown.current > 0) dtwCooldown.current--;
-
-              if (detected && dtwCooldown.current === 0) {
-                pushFrame(featureVec).then(fill => {
-                  bufferFillRef.current = fill;
-                });
-
-                dtwEvalCounter.current++;
-                
-                if (dtwEvalCounter.current % 4 === 0 && !isMatchingRef.current) {
-                  isMatchingRef.current = true;
-                  matchGesture().then(match => {
-                    isMatchingRef.current = false;
-                    if (match.gesture) {
-                      setLastMatch(match);
-                      dtwCooldown.current = 30; // 1.0 second cooldown at 30fps
-                      debounceGestureRef.current = null;
-                      debounceCountRef.current = 0;
-                      clearBuffer();
-                      onGestureRecognizedRef.current?.(match.gesture, match.distance, match.confidence);
-                    }
-                  }).catch(err => {
-                    console.error("Worker match failed:", err);
-                    isMatchingRef.current = false;
-                  });
-                }
-              } else {
-                bufferFillRef.current = getBufferFill();
-              }
+              handleDetectedFrame(visionResult.result, visionResult.featureVec, frameTime);
 
               const t1 = performance.now();
               if (Math.random() < 0.02) {
-                console.log(`[Profiler] Vision worker roundtrip: ${(t1 - t0).toFixed(1)}ms`);
+                console.log(`[Profiler] Vision worker roundtrip: ${(t1 - frameTime).toFixed(1)}ms`);
               }
             })
             .catch(err => {
@@ -895,13 +861,13 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
                 <div className="w-20 h-1.5 bg-white/12 rounded overflow-hidden">
                   <div
                     className="h-full bg-sky-400 transition-all duration-100"
-                    style={{ width: `${(bufferFill / 90) * 100}%` }}
+                    style={{ width: `${Math.min(100, (bufferFill / BUFFER_SIZE) * 100)}%` }}
                   />
                 </div>
-                <span className="text-zinc-300">{bufferFill}/90</span>
+                <span className="text-zinc-300">{bufferFill}/{BUFFER_SIZE}</span>
               </div>
               {templatesLoaded && (
-                <div className="text-[10px] font-mono text-zinc-400">
+                <div key={templateVersion} className="text-[10px] font-mono text-zinc-400">
                   Templates: {getTemplateCount()} ({getTemplateNames().join(", ")})
                 </div>
               )}
@@ -1107,6 +1073,9 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         isOpen={isRecorderOpen}
         onClose={() => setIsRecorderOpen(false)}
         registerFrameHandler={handleRegisterFrameHandler}
+        onTemplatesSaved={() => {
+          void reloadTemplates();
+        }}
       />
     </div>
   );

@@ -3,15 +3,16 @@
   "1": "EmscriptenEH",
   "2": "readdir",
   "3": "readdir",
+  "4": "mem0ai@^3.1.6",
   "20": "App.tsx",
   "23": "index.ts",
   "48": "dependencies",
   "67": "package.json",
   "70": "graphify CLI tool",
+  "74": "dtwWorker.ts",
   "90": "bundle-models.mjs",
   "111": "abort",
   "113": "abort",
   "172": "ref_path",
-  "265": "@capacitor/cli",
-  "269": "motion"
+  "265": "@capacitor/cli"
 }

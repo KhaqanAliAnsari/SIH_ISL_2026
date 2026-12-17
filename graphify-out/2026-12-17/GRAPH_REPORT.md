@@ -1,4 +1,4 @@
-# Graph Report - SIH_ISL_2026  (2026-12-16)
+# Graph Report - SIH_ISL_2026  (2026-12-17)
 
 ## Corpus Check
 - 77 files · ~150,653 words
@@ -315,7 +315,7 @@ Nodes (3): config, @capacitor/cli@^8.5.0, @capacitor/cli
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `LRUCache` connect `SIH 2026 - Master Q&A & Architectural Deep Dive` to `index.ts`?**
-  _High betweenness centrality (0.301) - this node is a cross-community bridge._
+  _High betweenness centrality (0.304) - this node is a cross-community bridge._
 - **Are the 62 inferred relationships involving `ModuleFactory()` (e.g. with `__asyncjs__mediapipe_map_buffer_jspi()` and `BeginGlQueryTiming()`) actually correct?**
   _`ModuleFactory()` has 62 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `RFC-2279`, `RFC-3629`, `RFC-2279` to the rest of the system?**
@@ -323,8 +323,8 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `vision_wasm_internal.js` be split into smaller, more focused modules?**
   _Cohesion score 0.009389671361502348 - nodes in this community are weakly interconnected._
 - **Why does `@google/genai` connect `index.ts` to `package.json`?**
-  _High betweenness centrality (0.223) - this node is a cross-community bridge._
+  _High betweenness centrality (0.221) - this node is a cross-community bridge._
 - **Should `App.tsx` be split into smaller, more focused modules?**
   _Cohesion score 0.05366336633663366 - nodes in this community are weakly interconnected._
 - **Why does `ModuleFactory()` connect `ModuleFactory` to `instantiateArrayBuffer`, `makeEntry`, `makeBlendState`, `createWasm`, `run`, `makeVertexAttributes`, `makeColorAttachments`, `convertReturnValue`, `custom_emscripten_dbgn`, `doCallback`, `fullscreenChange`, `makeDepthStencilState`, `vision_wasm_module_internal.js`, `registerType`?**
-  _High betweenness centrality (0.211) - this node is a cross-community bridge._
+  _High betweenness centrality (0.217) - this node is a cross-community bridge._
