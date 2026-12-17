@@ -14,7 +14,7 @@ import {
 import { Capacitor } from "@capacitor/core";
 import {
   FEATURE_DIM,
-  LEGACY_ASPECT_RATIO,
+  TEMPLATE_ASPECT_RATIO,
   extractHolisticFeatureVector,
   isBodyDetected,
   resolvePhysicalHands,
@@ -24,7 +24,7 @@ import { HolisticLandmarkSmoother } from "./oneEuroFilter";
 
 export {
   FEATURE_DIM,
-  LEGACY_ASPECT_RATIO,
+  TEMPLATE_ASPECT_RATIO,
   extractHolisticFeatureVector,
   isBodyDetected,
   resolvePhysicalHands,
@@ -40,14 +40,14 @@ export const HAND_CONNECTIONS: [number, number][] = [
   [5, 9], [9, 13], [13, 17],
 ];
 
+export const POSE_UPPER_BODY_INDICES = new Set([11, 12, 13, 14, 15, 16]);
 export const POSE_UPPER_BODY_CONNECTIONS: [number, number][] = [
   [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
 ];
 
-export const POSE_MODEL_FILENAME = "pose_landmarker_full.task";
+export const POSE_MODEL_FILENAME = "pose_landmarker_lite.task";
 export const HAND_MODEL_FILENAME = "hand_landmarker.task";
 const MEDIAPIPE_WASM_VERSION = "1.0.1";
-const POSE_STRIDE = 3; // Run Pose every 3rd frame (~10 FPS) while Hands run every frame (~30 FPS)
 
 export function getWasmUrl(): string {
   if (Capacitor.isNativePlatform() || import.meta.env.VITE_LOCAL_MODELS === "true") {
@@ -70,42 +70,46 @@ export function getModelUrl(filename: string): string {
   return cdnPaths[filename] ?? localUrl;
 }
 
+/**
+ * Create PoseLandmarker then HandLandmarker sequentially so MediaPipe's internal
+ * `self.ModuleFactory` setup never races between concurrent `createFromOptions` calls.
+ * When `restoreModuleFactory` is provided (ES module workers), restores `ModuleFactory`
+ * before each instantiation to prevent `"ModuleFactory not set."`.
+ */
 export async function createLandmarkerPair(
   vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
   poseModelUrl: string,
   handModelUrl: string,
   delegate: "GPU" | "CPU",
-  canvasOption?: OffscreenCanvas
+  restoreModuleFactory?: () => Promise<void>
 ): Promise<[PoseLandmarker, HandLandmarker]> {
-  const canvasExtra = canvasOption ? { canvas: canvasOption as any } : {};
-  return Promise.all([
-    PoseLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: poseModelUrl, delegate },
-      runningMode: "VIDEO",
-      numPoses: 1,
-      minPoseDetectionConfidence: 0.55,
-      minPosePresenceConfidence: 0.55,
-      minTrackingConfidence: 0.55,
-      ...canvasExtra,
-    }),
-    HandLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: handModelUrl, delegate },
-      runningMode: "VIDEO",
-      numHands: 2,
-      minHandDetectionConfidence: 0.6,
-      minHandPresenceConfidence: 0.6,
-      minTrackingConfidence: 0.6,
-      ...canvasExtra,
-    }),
-  ]);
+  if (restoreModuleFactory) await restoreModuleFactory();
+  const pose = await PoseLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: poseModelUrl, delegate },
+    runningMode: "VIDEO",
+    numPoses: 1,
+    minPoseDetectionConfidence: 0.55,
+    minPosePresenceConfidence: 0.55,
+    minTrackingConfidence: 0.55,
+  });
+
+  if (restoreModuleFactory) await restoreModuleFactory();
+  const hand = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: handModelUrl, delegate },
+    runningMode: "VIDEO",
+    numHands: 2,
+    minHandDetectionConfidence: 0.55,
+    minHandPresenceConfidence: 0.55,
+    minTrackingConfidence: 0.55,
+  });
+
+  return [pose, hand];
 }
 
 // ─── Main Thread Fallback ──────────────────────────────────────────────
 let mainPoseLandmarker: PoseLandmarker | null = null;
 let mainHandLandmarker: HandLandmarker | null = null;
 let mainLastTimestamp = 0;
-let mainPoseFrameCounter = 0;
-let mainLastPose: NormalizedLandmark[] | null = null;
 const mainSmoother = new HolisticLandmarkSmoother();
 
 export async function initMainThreadLandmarker(): Promise<void> {
@@ -137,13 +141,9 @@ export function detectMainThread(video: HTMLVideoElement, timestamp: number): Ho
   mainLastTimestamp = now;
 
   try {
-    if (mainPoseFrameCounter % POSE_STRIDE === 0 || !mainLastPose) {
-      const poseResult = mainPoseLandmarker.detectForVideo(video, now);
-      const rawPose = poseResult.landmarks?.length ? poseResult.landmarks[0] : null;
-      mainLastPose = mainSmoother.smoothPose(rawPose, now);
-    }
-    mainPoseFrameCounter++;
-    result.pose = mainLastPose;
+    const poseResult = mainPoseLandmarker.detectForVideo(video, now);
+    const rawPose = poseResult.landmarks?.length ? poseResult.landmarks[0] : null;
+    result.pose = mainSmoother.smoothPose(rawPose, now);
 
     const handResult = mainHandLandmarker.detectForVideo(video, now);
     const { leftHand, rightHand } = resolvePhysicalHands(
@@ -169,7 +169,5 @@ export function closeMainThreadLandmarker(): void {
     mainHandLandmarker = null;
   }
   mainLastTimestamp = 0;
-  mainPoseFrameCounter = 0;
-  mainLastPose = null;
   mainSmoother.reset();
 }

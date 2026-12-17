@@ -14,7 +14,59 @@ interface TemplateRecorderModalProps {
 
 const TEMPLATES_PER_CLASS = 10;
 const MAX_FRAMES = 40;
+const RECORD_TARGET_MS = 1350;
+const MIN_RECORD_FRAMES = 12;
 const COUNTDOWN_SECONDS = 2;
+
+function resampleRecordedFrames(
+  samples: Array<{ vec: Float32Array; t: number }>,
+  targetCount: number
+): Float32Array[] {
+  if (samples.length === 0) return [];
+  if (samples.length === targetCount) return samples.map((s) => s.vec);
+
+  const t0 = samples[0].t;
+  const tEnd = samples[samples.length - 1].t;
+  const span = tEnd - t0;
+  const out: Float32Array[] = new Array(targetCount);
+
+  let cursor = 0;
+  for (let i = 0; i < targetCount; i++) {
+    const pos = span > 1
+      ? t0 + (i / (targetCount - 1)) * span
+      : (i / (targetCount - 1)) * (samples.length - 1);
+
+    let i0 = 0;
+    let i1 = 0;
+    let alpha = 0;
+    if (span > 1) {
+      while (cursor + 1 < samples.length && samples[cursor + 1].t < pos) cursor++;
+      i0 = cursor;
+      i1 = Math.min(samples.length - 1, cursor + 1);
+      const dt = samples[i1].t - samples[i0].t;
+      alpha = dt > 0.5 ? Math.max(0, Math.min(1, (pos - samples[i0].t) / dt)) : 0;
+    } else {
+      i0 = Math.floor(pos);
+      i1 = Math.min(samples.length - 1, i0 + 1);
+      alpha = pos - i0;
+    }
+
+    const v0 = samples[i0].vec;
+    const v1 = samples[i1].vec;
+    const dst = new Float32Array(v0.length);
+    const inv = 1 - alpha;
+    for (let d = 0; d < dst.length; d++) {
+      // Never interpolate between an active hand and zeroed frames
+      if (d >= 22 && ((v0[d] === 0 && v1[d] !== 0) || (v1[d] === 0 && v0[d] !== 0))) {
+        dst[d] = alpha < 0.5 ? v0[d] : v1[d];
+      } else {
+        dst[d] = v0[d] * inv + v1[d] * alpha;
+      }
+    }
+    out[i] = dst;
+  }
+  return out;
+}
 
 export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
   isOpen,
@@ -30,7 +82,8 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
   const [lastSavedFile, setLastSavedFile] = useState("");
   const [saveTargetNote, setSaveTargetNote] = useState("");
 
-  const framesRef = useRef<Float32Array[]>([]);
+  const framesRef = useRef<Array<{ vec: Float32Array; t: number }>>([]);
+  const recordStartTimeRef = useRef<number>(0);
   const stateRef = useRef(state);
   // BUG 1 FIX: Mirror recordedCount in a ref so saveTemplate always reads the latest value
   const recordedCountRef = useRef(0);
@@ -84,19 +137,24 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
   useEffect(() => {
     if (state === 'RECORDING') {
       savingRef.current = false; // Reset guard when entering RECORDING
+      recordStartTimeRef.current = performance.now();
       registerFrameHandler((frame: Float32Array) => {
         // BUG 2 FIX: Bail immediately if we've already hit MAX_FRAMES
         if (savingRef.current) return;
+        const now = performance.now();
 
-        // Must copy the frame because the ring buffer recycles Float32Arrays!
-        framesRef.current.push(new Float32Array(frame));
+        framesRef.current.push({ vec: new Float32Array(frame), t: now });
         setFrameCount(framesRef.current.length);
 
-        if (framesRef.current.length >= MAX_FRAMES) {
+        const elapsedMs = now - recordStartTimeRef.current;
+        if (
+          framesRef.current.length >= MAX_FRAMES ||
+          (elapsedMs >= RECORD_TARGET_MS && framesRef.current.length >= MIN_RECORD_FRAMES)
+        ) {
           // BUG 2 FIX: Set guard SYNCHRONOUSLY before async setState
           savingRef.current = true;
           setState('SAVED');
-          saveTemplate();
+          void saveTemplate();
         }
       });
     } else {
@@ -115,18 +173,20 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
 
   const saveTemplate = async () => {
     try {
-      const framesToSave = framesRef.current;
+      const samplesToSave = framesRef.current;
 
       // BUG 5 FIX: Guard against empty frame arrays
-      if (framesToSave.length === 0) {
+      if (samplesToSave.length === 0) {
         console.warn("[TemplateRecorder] saveTemplate called with 0 frames, skipping.");
         setState('IDLE');
         return;
       }
 
+      const framesToSave = resampleRecordedFrames(samplesToSave, MAX_FRAMES);
+
       // BUG 1 FIX: Read from ref instead of stale closure variable
-      const currentCount = recordedCountRef.current;
-      const num = (currentCount + 1).toString().padStart(2, "0");
+      const nextCount = recordedCountRef.current + 1;
+      const num = nextCount.toString().padStart(2, "0");
       const safeName = gestureName.trim().toLowerCase().replace(/\s+/g, "_");
       const filename = `reference_${safeName}_${num}.npy`;
 
@@ -155,22 +215,21 @@ export const TemplateRecorderModal: React.FC<TemplateRecorderModalProps> = ({
 
       if (savedLocal || savedRemote) {
         savedAnyInSessionRef.current = true;
+        recordedCountRef.current = nextCount;
+        setRecordedCount(nextCount);
         setLastSavedFile(filename);
         setSaveTargetNote(savedRemote && savedLocal ? "Saved to server & device" : savedRemote ? "Saved to server" : "Saved locally on device");
-        setRecordedCount((prev) => {
-          const next = prev + 1;
-          if (next >= TEMPLATES_PER_CLASS) {
-            setState('DONE');
-            onTemplatesSaved?.();
-          } else {
-            // BUG 3 FIX: Use delayTimerRef (setTimeout) — cleared with clearTimeout
-            delayTimerRef.current = setTimeout(() => {
-              setState('COUNTDOWN');
-              startCountdown(0.5);
-            }, 500);
-          }
-          return next;
-        });
+
+        if (nextCount >= TEMPLATES_PER_CLASS) {
+          setState('DONE');
+          onTemplatesSaved?.();
+        } else {
+          // BUG 3 FIX: Use delayTimerRef (setTimeout) — cleared with clearTimeout
+          delayTimerRef.current = setTimeout(() => {
+            setState('COUNTDOWN');
+            startCountdown(0.5);
+          }, 500);
+        }
       } else {
         console.error("Failed to save template locally and remotely");
         setState('IDLE');

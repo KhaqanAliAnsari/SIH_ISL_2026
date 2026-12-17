@@ -2,31 +2,30 @@
  * dtwWorker.ts
  *
  * Dedicated Web Worker for Dynamic Time Warping gesture classification over
- * scale- and aspect-normalized 99-D kinematic descriptors (hands + shoulders/elbows).
- *
- * Key upgrades:
- *   - Converts legacy (40, 106) `.npy` templates and live frames identically via canonicalize106Frame().
- *   - Timestamp-based resampling normalizes any live camera FPS (12-60fps) to 40-frame sequences.
- *   - Margin-aware calibrated confidence + 2-hit debounce eliminates 1-frame flicker false triggers.
- *   - Dynamically loads bundled static templates, Express `/api/templates`, and local IndexedDB overrides.
+ * rotation-, scale-, and 16:9-aspect-normalized hand + arm kinematic descriptors.
  */
 
 import {
-  CANONICAL_DIM,
+  ARMS_DIM,
   FEATURE_DIM,
-  LEGACY_ASPECT_RATIO,
+  HAND_COORD_DIM,
+  HAND_SHAPE_DIM,
+  INTER_DIM,
+  TEMPLATE_ASPECT_RATIO,
   canonicalFrameDistance,
   canonicalize106Frame,
   type CanonicalFrame,
 } from "./gestureFeatures";
 import { listCustomTemplates } from "./templateStore";
 
-const BUFFER_SIZE = 120; // ~4s at 30fps, ~6-8s at lower mobile FPS
+const BUFFER_SIZE = 120;
 const RESAMPLED_LEN = 40;
-const DEFAULT_THRESHOLD = 5.0; // Canonical per-frame distance × 10 (raw ~0.50)
+const DEFAULT_THRESHOLD = 5.5;
 const SAKOE_CHIBA_RADIUS = 5;
 const COOLDOWN_MS = 1000;
-const DEBOUNCE_WINDOW_MS = 900;
+const DEBOUNCE_WINDOW_MS = 1000;
+const STALE_GAP_MS = 1800;
+const NO_HAND_STALE_MS = 1400;
 const STATIC_CLASSES = [
   "1", "2", "4", "8",
   "bad", "fine", "good", "hello", "how", "i", "morning", "no", "thank_you", "yes", "you",
@@ -51,10 +50,13 @@ interface BufferedFrame {
 // ─── State ───────────────────────────────────────────────────────────
 let templateClasses: Record<string, GestureTemplateClass> = {};
 let threshold = DEFAULT_THRESHOLD;
-let lastRecognitionTime = 0;
+let lastRecognitionTime = -Infinity;
+let lastActiveHandTime = 0;
+let lastFrameTime = 0;
 let pendingCandidate: string | null = null;
 let pendingCandidateCount = 0;
-let pendingCandidateAt = 0;
+let pendingCandidateAt = -Infinity;
+let lastDiagnosticLogTime = -Infinity;
 
 // ─── Timestamped Ring Buffer ─────────────────────────────────────────
 const ringBuffer: Array<BufferedFrame | undefined> = new Array(BUFFER_SIZE);
@@ -68,22 +70,33 @@ const MAX_SEQ_LEN = RESAMPLED_LEN + 1;
 let dtwPrevRow = new Float64Array(MAX_SEQ_LEN + 1);
 let dtwCurrRow = new Float64Array(MAX_SEQ_LEN + 1);
 
-// Candidate time windows in ms (0.8x, 1.0x, 1.2x of 40@30fps = 1333ms) × slight end shifts
+// Covers brief 0.55s digits through 1.6s multi-part dynamic signs
 const WINDOW_SPECS: Array<{ durationMs: number; endLagMs: number }> = [
-  { durationMs: 1333, endLagMs: 0 },
-  { durationMs: 1067, endLagMs: 0 },
+  { durationMs: 650, endLagMs: 0 },
+  { durationMs: 950, endLagMs: 0 },
+  { durationMs: 1300, endLagMs: 0 },
   { durationMs: 1600, endLagMs: 0 },
-  { durationMs: 1333, endLagMs: 220 },
-  { durationMs: 1067, endLagMs: 220 },
+  { durationMs: 950, endLagMs: 180 },
+  { durationMs: 1300, endLagMs: 180 },
 ];
 
-// Pre-allocated resampled sequences (zero GC per match)
-const resampledPool: CanonicalFrame[][] = WINDOW_SPECS.map(() =>
-  Array.from({ length: RESAMPLED_LEN }, () => ({
-    vec: new Float32Array(CANONICAL_DIM),
+function createEmptyCanonical(): CanonicalFrame {
+  return {
+    arms: new Float32Array(ARMS_DIM),
+    inter: new Float32Array(INTER_DIM),
+    lhCoords: new Float32Array(HAND_COORD_DIM),
+    lhShape: new Float32Array(HAND_SHAPE_DIM),
+    rhCoords: new Float32Array(HAND_COORD_DIM),
+    rhShape: new Float32Array(HAND_SHAPE_DIM),
     hasL: false,
     hasR: false,
-  }))
+    lResting: false,
+    rResting: false,
+  };
+}
+
+const resampledPool: CanonicalFrame[][] = WINDOW_SPECS.map(() =>
+  Array.from({ length: RESAMPLED_LEN }, () => createEmptyCanonical())
 );
 
 function parseNpy(buffer: ArrayBuffer): Float32Array[] {
@@ -128,27 +141,16 @@ function parseClassName(filename: string): string {
   return match ? match[1] : base;
 }
 
-function resampleSequence(
-  frames: CanonicalFrame[],
-  targetLen: number
-): CanonicalFrame[] {
-  if (frames.length === targetLen) return frames;
-  if (frames.length === 0) return [];
-  const out: CanonicalFrame[] = new Array(targetLen);
-  for (let i = 0; i < targetLen; i++) {
-    const pos = targetLen === 1 ? 0 : (i / (targetLen - 1)) * (frames.length - 1);
-    const idx0 = Math.floor(pos);
-    const idx1 = Math.min(frames.length - 1, idx0 + 1);
-    const alpha = pos - idx0;
-    const dst: CanonicalFrame = {
-      vec: new Float32Array(CANONICAL_DIM),
-      hasL: false,
-      hasR: false,
-    };
-    interpolateCanonical(frames[idx0], frames[idx1], alpha, dst);
-    out[i] = dst;
+function interpolateArray(
+  a: Float32Array,
+  b: Float32Array,
+  alpha: number,
+  dst: Float32Array
+): void {
+  const inv = 1 - alpha;
+  for (let i = 0; i < a.length; i++) {
+    dst[i] = a[i] * inv + b[i] * alpha;
   }
-  return out;
 }
 
 function interpolateCanonical(
@@ -157,47 +159,66 @@ function interpolateCanonical(
   alpha: number,
   dst: CanonicalFrame
 ): void {
-  const inv = 1 - alpha;
-  // Arms [0..11] and inter-hand [96..98]
-  for (let i = 0; i < 12; i++) {
-    dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
-  }
-  for (let i = 96; i < 99; i++) {
-    dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
-  }
+  interpolateArray(a.arms, b.arms, alpha, dst.arms);
+  interpolateArray(a.inter, b.inter, alpha, dst.inter);
 
-  // Never interpolate between a detected hand and zeros
   if (a.hasL && b.hasL) {
     dst.hasL = true;
-    for (let i = 12; i < 54; i++) {
-      dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
-    }
+    interpolateArray(a.lhCoords, b.lhCoords, alpha, dst.lhCoords);
+    interpolateArray(a.lhShape, b.lhShape, alpha, dst.lhShape);
   } else if (a.hasL && alpha < 0.5) {
     dst.hasL = true;
-    dst.vec.set(a.vec.subarray(12, 54), 12);
+    dst.lhCoords.set(a.lhCoords);
+    dst.lhShape.set(a.lhShape);
   } else if (b.hasL && alpha >= 0.5) {
     dst.hasL = true;
-    dst.vec.set(b.vec.subarray(12, 54), 12);
+    dst.lhCoords.set(b.lhCoords);
+    dst.lhShape.set(b.lhShape);
   } else {
     dst.hasL = false;
-    dst.vec.fill(0, 12, 54);
+    dst.lhCoords.fill(0);
+    dst.lhShape.fill(0);
   }
 
   if (a.hasR && b.hasR) {
     dst.hasR = true;
-    for (let i = 54; i < 96; i++) {
-      dst.vec[i] = a.vec[i] * inv + b.vec[i] * alpha;
-    }
+    interpolateArray(a.rhCoords, b.rhCoords, alpha, dst.rhCoords);
+    interpolateArray(a.rhShape, b.rhShape, alpha, dst.rhShape);
   } else if (a.hasR && alpha < 0.5) {
     dst.hasR = true;
-    dst.vec.set(a.vec.subarray(54, 96), 54);
+    dst.rhCoords.set(a.rhCoords);
+    dst.rhShape.set(a.rhShape);
   } else if (b.hasR && alpha >= 0.5) {
     dst.hasR = true;
-    dst.vec.set(b.vec.subarray(54, 96), 54);
+    dst.rhCoords.set(b.rhCoords);
+    dst.rhShape.set(b.rhShape);
   } else {
     dst.hasR = false;
-    dst.vec.fill(0, 54, 96);
+    dst.rhCoords.fill(0);
+    dst.rhShape.fill(0);
   }
+
+  dst.lResting = alpha < 0.5 ? a.lResting : b.lResting;
+  dst.rResting = alpha < 0.5 ? a.rResting : b.rResting;
+}
+
+function resampleSequence(
+  frames: CanonicalFrame[],
+  targetLen: number
+): CanonicalFrame[] {
+  if (frames.length === targetLen) return frames;
+  if (frames.length === 0) return [];
+  const out: CanonicalFrame[] = new Array(targetLen);
+  for (let i = 0; i < targetLen; i++) {
+    const pos = (i / (targetLen - 1)) * (frames.length - 1);
+    const idx0 = Math.floor(pos);
+    const idx1 = Math.min(frames.length - 1, idx0 + 1);
+    const alpha = pos - idx0;
+    const dst = createEmptyCanonical();
+    interpolateCanonical(frames[idx0], frames[idx1], alpha, dst);
+    out[i] = dst;
+  }
+  return out;
 }
 
 function fillSnapshot(): number {
@@ -214,8 +235,8 @@ function fillSnapshot(): number {
 }
 
 /**
- * Resample live timestamped frames cleanly across [startTime, endTime] into `outSeq`.
- * Adapts to any live camera frame rate without distortion.
+ * Resample an active-hand-trimmed window `[startT .. endT]` onto `RESAMPLED_LEN` frames.
+ * Trimming leading/trailing frames without detected hands stops idle gaps from diluting brief signs.
  */
 function buildResampledWindow(
   snapLen: number,
@@ -228,22 +249,48 @@ function buildResampledWindow(
   const endT = latestT - endLagMs;
   const startT = endT - durationMs;
 
-  if (endT - oldestT < durationMs * 0.65) {
+  if (endT - oldestT < durationMs * 0.6) {
     return false;
   }
 
-  const effectiveStart = Math.max(oldestT, startT);
-  let cursor = 0;
+  let firstIdx = -1;
+  let lastIdx = -1;
+  let activeHands = 0;
+  let totalInWin = 0;
 
+  for (let i = 0; i < snapLen; i++) {
+    const t = snapshotBuffer[i].timestamp;
+    if (t < startT || t > endT) continue;
+    totalInWin++;
+    const c = snapshotBuffer[i].canonical;
+    if (c.hasL || c.hasR) {
+      activeHands++;
+      if (firstIdx < 0) firstIdx = i;
+      lastIdx = i;
+    }
+  }
+
+  if (firstIdx < 0 || lastIdx <= firstIdx || totalInWin < 6) {
+    return false;
+  }
+  if (activeHands < 5 || activeHands / (lastIdx - firstIdx + 1) < 0.45) {
+    return false;
+  }
+
+  const trimStartT = snapshotBuffer[firstIdx].timestamp;
+  const trimEndT = snapshotBuffer[lastIdx].timestamp;
+  if (trimEndT - trimStartT < 250) {
+    return false;
+  }
+
+  let cursor = firstIdx;
   for (let i = 0; i < RESAMPLED_LEN; i++) {
-    const targetT = effectiveStart + (i / (RESAMPLED_LEN - 1)) * (endT - effectiveStart);
-
-    while (cursor + 1 < snapLen && snapshotBuffer[cursor + 1].timestamp < targetT) {
+    const targetT = trimStartT + (i / (RESAMPLED_LEN - 1)) * (trimEndT - trimStartT);
+    while (cursor + 1 <= lastIdx && snapshotBuffer[cursor + 1].timestamp < targetT) {
       cursor++;
     }
-
     const f0 = snapshotBuffer[cursor];
-    const f1 = cursor + 1 < snapLen ? snapshotBuffer[cursor + 1] : f0;
+    const f1 = cursor + 1 <= lastIdx ? snapshotBuffer[cursor + 1] : f0;
     const dt = f1.timestamp - f0.timestamp;
     const alpha = dt > 0.5 ? Math.max(0, Math.min(1, (targetT - f0.timestamp) / dt)) : 0;
     interpolateCanonical(f0.canonical, f1.canonical, alpha, outSeq[i]);
@@ -294,6 +341,20 @@ function dtwDistance(
   return dtwPrevRow[m];
 }
 
+function scoreConfidence(dist: number, margin: number): number {
+  if (dist >= threshold) return 0;
+  const base = 100 * (1 - 0.46 * Math.pow(dist / threshold, 1.35));
+  const marginAdj = Math.max(-10, Math.min(8, (margin - 1.2) * 16));
+  return Math.max(0, Math.min(100, Math.round(base + marginAdj)));
+}
+
+function resetBufferState(): void {
+  ringHead = 0;
+  ringCount = 0;
+  pendingCandidate = null;
+  pendingCandidateCount = 0;
+}
+
 function matchGesture() {
   const result = {
     gesture: null as string | null,
@@ -303,22 +364,21 @@ function matchGesture() {
     bufferFill: ringCount,
   };
 
-  if (ringCount < 10 || Object.keys(templateClasses).length === 0) {
+  if (ringCount < 8 || Object.keys(templateClasses).length === 0) {
     return result;
   }
 
-  const now = Date.now();
+  const now = performance.now();
   if (now - lastRecognitionTime < COOLDOWN_MS) {
     return result;
   }
 
   const snapLen = fillSnapshot();
   const totalSpanMs = snapshotBuffer[snapLen - 1].timestamp - snapshotBuffer[0].timestamp;
-  if (totalSpanMs < 550) {
+  if (totalSpanMs < 350) {
     return result;
   }
 
-  // Build valid resampled windows once for all templates
   const activeWindows: CanonicalFrame[][] = [];
   for (let w = 0; w < WINDOW_SPECS.length; w++) {
     const spec = WINDOW_SPECS[w];
@@ -326,13 +386,18 @@ function matchGesture() {
       activeWindows.push(resampledPool[w]);
     }
   }
+
   if (activeWindows.length === 0) {
-    // Fallback if buffer is still filling (< ~700ms): resample whole span to 40
-    const whole = resampleSequence(
-      snapshotBuffer.slice(0, snapLen).map((f) => f.canonical),
-      RESAMPLED_LEN
-    );
-    activeWindows.push(whole);
+    // Allow matching early active buffers (<650ms) when hands are clearly visible
+    const activeFrames: CanonicalFrame[] = [];
+    for (let i = 0; i < snapLen; i++) {
+      const c = snapshotBuffer[i].canonical;
+      if (c.hasL || c.hasR) activeFrames.push(c);
+    }
+    if (activeFrames.length < 8) {
+      return result;
+    }
+    activeWindows.push(resampleSequence(activeFrames, RESAMPLED_LEN));
   }
 
   let bestGesture: string | null = null;
@@ -371,22 +436,16 @@ function matchGesture() {
 
   result.distance = minDistance;
 
-  if (bestGesture !== null && minDistance < threshold) {
+  if (bestGesture !== null) {
     const margin =
       Number.isFinite(secondBestDistance) && minDistance > 0.01
         ? secondBestDistance / minDistance
         : 2.0;
-
-    // Stretched exponential calibration + class-separation margin adjustment
-    const scale = threshold * 0.84;
-    const baseConf = 100 * Math.exp(-Math.pow(minDistance / scale, 1.5));
-    const marginAdj = Math.max(-14, Math.min(10, (margin - 1.2) * 18));
-    const calculatedConfidence = Math.max(0, Math.min(100, Math.round(baseConf + marginAdj)));
-
+    const calculatedConfidence = scoreConfidence(minDistance, margin);
     const hasAcceptableMargin = !Number.isFinite(secondBestDistance) || margin >= 1.12;
-    if (calculatedConfidence >= 58 && hasAcceptableMargin) {
-      // Immediate confirmation when very confident and clearly separated; otherwise 2-hit debounce
-      const fastTrack = calculatedConfidence >= 86 && margin >= 1.45;
+
+    if (minDistance < threshold && calculatedConfidence >= 55 && hasAcceptableMargin) {
+      const fastTrack = calculatedConfidence >= 82 && margin >= 1.35;
       if (!fastTrack) {
         if (
           pendingCandidate === bestGesture &&
@@ -412,13 +471,17 @@ function matchGesture() {
       console.log(
         `[DTW Worker] ✅ RECOGNIZED: "${bestGesture}" dist=${minDistance.toFixed(2)} margin=${margin.toFixed(2)}x conf=${calculatedConfidence}%`
       );
-    } else {
-      pendingCandidate = null;
-      pendingCandidateCount = 0;
+      return result;
     }
-  } else {
+
     pendingCandidate = null;
     pendingCandidateCount = 0;
+    if (now - lastDiagnosticLogTime >= 2500) {
+      lastDiagnosticLogTime = now;
+      console.log(
+        `[DTW Worker] Top candidate "${bestGesture}" dist=${minDistance.toFixed(2)} (thresh=${threshold}) margin=${margin.toFixed(2)}x conf=${calculatedConfidence}%`
+      );
+    }
   }
 
   return result;
@@ -442,8 +505,19 @@ async function fetchTemplateBuffer(
   for (const url of urlsToTry) {
     try {
       const attempt = await fetch(url);
-      if (attempt.ok) {
-        return await attempt.arrayBuffer();
+      if (!attempt.ok) continue;
+      const contentType = (attempt.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("text/html")) continue;
+
+      const buf = await attempt.arrayBuffer();
+      if (buf.byteLength < 12) continue;
+      const view = new DataView(buf);
+      const magic = String.fromCharCode(
+        view.getUint8(0), view.getUint8(1), view.getUint8(2),
+        view.getUint8(3), view.getUint8(4), view.getUint8(5)
+      );
+      if (magic === "\x93NUMPY") {
+        return buf;
       }
     } catch {
       // Try next URL
@@ -464,7 +538,6 @@ async function loadAllTemplates(apiBase: string): Promise<string[]> {
     }
   }
 
-  // 1. Static bundled manifest
   const staticFiles = new Set<string>();
   for (const cls of STATIC_CLASSES) {
     for (let v = 1; v <= VARIATIONS_PER_CLASS; v++) {
@@ -472,7 +545,6 @@ async function loadAllTemplates(apiBase: string): Promise<string[]> {
     }
   }
 
-  // 2. Dynamic backend template discovery (picks up newly created gestures & overrides)
   const apiFiles = new Set<string>();
   const listUrls = [
     baseUrl ? `${baseUrl}/api/templates` : null,
@@ -497,11 +569,10 @@ async function loadAllTemplates(apiBase: string): Promise<string[]> {
         }
       }
     } catch {
-      // Express / serverless API absent (e.g. offline APK) — continue cleanly
+      // Express / serverless API unavailable (offline APK / static hosting)
     }
   }
 
-  // 3. Browser IndexedDB custom gestures (offline APK & immediate client saves)
   const idbMap = new Map<string, ArrayBuffer>();
   const idbRecords = await listCustomTemplates();
   for (const rec of idbRecords) {
@@ -528,7 +599,7 @@ async function loadAllTemplates(apiBase: string): Promise<string[]> {
 
         const rawFrames = parseNpy(buffer);
         const canonicalSeq = resampleSequence(
-          rawFrames.map((fr) => canonicalize106Frame(fr, LEGACY_ASPECT_RATIO)),
+          rawFrames.map((fr) => canonicalize106Frame(fr, TEMPLATE_ASPECT_RATIO)),
           RESAMPLED_LEN
         );
         successCount++;
@@ -573,10 +644,19 @@ self.onmessage = async (e: MessageEvent) => {
       const timestamp: number =
         payload instanceof Float32Array ? performance.now() : payload.timestamp;
 
-      ringBuffer[ringHead] = {
-        canonical: canonicalize106Frame(vec, LEGACY_ASPECT_RATIO),
-        timestamp,
-      };
+      if (lastFrameTime > 0 && timestamp - lastFrameTime > STALE_GAP_MS) {
+        resetBufferState();
+      }
+      lastFrameTime = timestamp;
+
+      const canonical = canonicalize106Frame(vec, TEMPLATE_ASPECT_RATIO);
+      if (canonical.hasL || canonical.hasR) {
+        lastActiveHandTime = timestamp;
+      } else if (lastActiveHandTime > 0 && timestamp - lastActiveHandTime > NO_HAND_STALE_MS) {
+        resetBufferState();
+      }
+
+      ringBuffer[ringHead] = { canonical, timestamp };
       ringHead = (ringHead + 1) % BUFFER_SIZE;
       if (ringCount < BUFFER_SIZE) ringCount++;
       self.postMessage({ id, type: "PUSH_FRAME_DONE", payload: ringCount });
@@ -584,10 +664,7 @@ self.onmessage = async (e: MessageEvent) => {
       const result = matchGesture();
       self.postMessage({ id, type: "MATCH_GESTURE_DONE", payload: result });
     } else if (type === "CLEAR_BUFFER") {
-      ringHead = 0;
-      ringCount = 0;
-      pendingCandidate = null;
-      pendingCandidateCount = 0;
+      resetBufferState();
       self.postMessage({ id, type: "CLEAR_BUFFER_DONE" });
     } else if (type === "SET_THRESHOLD") {
       threshold = payload;

@@ -1,30 +1,42 @@
 /**
  * visionEngine.ts
  *
- * Async Proxy for the Dedicated Vision Web Worker.
- * Offloads all MediaPipe inference from the main UI thread.
+ * StrictMode-safe async proxy for the dedicated Vision Web Worker.
+ * Uses an epoch counter and single shared init promise so rapid mount/unmount
+ * cycles in React StrictMode never hit a 10s init timeout or orphan workers.
  */
 
-import VisionWorker from './visionWorker?worker';
+import VisionWorker from "./visionWorker?worker";
 import {
   getWasmUrl,
   getModelUrl,
   POSE_MODEL_FILENAME,
   HAND_MODEL_FILENAME,
-  LEGACY_ASPECT_RATIO,
+  TEMPLATE_ASPECT_RATIO,
   type HolisticResult,
-} from './holisticLandmarker';
+} from "./holisticLandmarker";
 
 export interface VisionResult {
   result: HolisticResult;
   featureVec: Float32Array;
 }
 
+const INIT_TIMEOUT_MS = 20000;
+
 let worker: Worker | null = null;
 let messageIdCounter = 0;
 const pendingPromises: Record<number, { resolve: (val: any) => void; reject: (err: any) => void }> = {};
-let isInitializing = false;
+let initPromise: Promise<{ delegate: string }> | null = null;
+let activeDelegate = "GPU";
 let isReady = false;
+let workerEpoch = 0;
+
+function rejectAllPending(err: Error): void {
+  for (const id in pendingPromises) {
+    pendingPromises[id].reject(err);
+    delete pendingPromises[id];
+  }
+}
 
 function ensureWorker(): Worker {
   if (!worker) {
@@ -32,7 +44,7 @@ function ensureWorker(): Worker {
     worker.onmessage = (e: MessageEvent) => {
       const { id, type, payload } = e.data;
       if (pendingPromises[id]) {
-        if (type === 'ERROR') {
+        if (type === "ERROR") {
           pendingPromises[id].reject(new Error(payload));
         } else {
           pendingPromises[id].resolve(payload);
@@ -41,13 +53,10 @@ function ensureWorker(): Worker {
       }
     };
     worker.onerror = (err) => {
-      console.error('[VisionEngine] Worker uncaught error:', err);
-      // Reject any pending promises on worker crash
-      for (const id in pendingPromises) {
-        pendingPromises[id].reject(err);
-        delete pendingPromises[id];
-      }
+      console.error("[VisionEngine] Worker uncaught error:", err);
+      rejectAllPending(new Error(err.message || "Vision worker crashed"));
       isReady = false;
+      initPromise = null;
     };
   }
   return worker;
@@ -70,84 +79,92 @@ function postToWorker<T>(type: string, payload?: any, transferList?: Transferabl
  * Initialize the Vision Worker with MediaPipe WASM and model files.
  */
 export async function initVisionWorker(): Promise<{ delegate: string }> {
-  if (isReady) return { delegate: 'GPU' };
-  if (isInitializing) {
-    // Wait for in-flight init if multiple calls occur
-    return new Promise((resolve, reject) => {
-      const check = setInterval(() => {
-        if (isReady) {
-          clearInterval(check);
-          resolve({ delegate: 'GPU' });
-        }
-      }, 50);
-      setTimeout(() => {
-        clearInterval(check);
-        if (!isReady) reject(new Error("Vision worker init timed out"));
-      }, 10000);
-    });
-  }
+  if (isReady && worker) return { delegate: activeDelegate };
+  if (initPromise) return initPromise;
 
-  isInitializing = true;
-  try {
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const epoch = workerEpoch;
+  initPromise = (async () => {
+    const origin = typeof window !== "undefined" ? window.location.origin : "";
     let wasmUrl = getWasmUrl();
     let poseModelUrl = getModelUrl(POSE_MODEL_FILENAME);
     let handModelUrl = getModelUrl(HAND_MODEL_FILENAME);
 
-    if (origin && wasmUrl.startsWith('/')) wasmUrl = `${origin}${wasmUrl}`;
-    if (origin && poseModelUrl.startsWith('/')) poseModelUrl = `${origin}${poseModelUrl}`;
-    if (origin && handModelUrl.startsWith('/')) handModelUrl = `${origin}${handModelUrl}`;
+    if (origin && wasmUrl.startsWith("/")) wasmUrl = `${origin}${wasmUrl}`;
+    if (origin && poseModelUrl.startsWith("/")) poseModelUrl = `${origin}${poseModelUrl}`;
+    if (origin && handModelUrl.startsWith("/")) handModelUrl = `${origin}${handModelUrl}`;
 
-    const res = await postToWorker<{ delegate: string }>('INIT', {
-      wasmUrl,
-      poseModelUrl,
-      handModelUrl,
-    });
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const res = await Promise.race([
+        postToWorker<{ delegate: string }>("INIT", {
+          wasmUrl,
+          poseModelUrl,
+          handModelUrl,
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error("Vision worker init timed out")),
+            INIT_TIMEOUT_MS
+          );
+        }),
+      ]);
 
-    isReady = true;
-    return res;
-  } finally {
-    isInitializing = false;
-  }
+      if (epoch !== workerEpoch) {
+        throw new Error("Vision worker closed during initialization");
+      }
+
+      isReady = true;
+      activeDelegate = res.delegate;
+      return res;
+    } catch (err) {
+      if (epoch === workerEpoch) {
+        initPromise = null;
+      }
+      throw err;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  })();
+
+  return initPromise;
 }
 
 /**
- * Detect pose and hands from a transferred ImageBitmap.
- * Transfers the ImageBitmap to the worker thread (zero-copy).
+ * Detect pose and hands from a transferred ImageBitmap (zero-copy).
  */
 export function detectFrame(
   bitmap: ImageBitmap,
   timestamp: number,
-  aspectRatio: number = LEGACY_ASPECT_RATIO
+  aspectRatio: number = TEMPLATE_ASPECT_RATIO
 ): Promise<VisionResult> {
-  if (!isReady && !isInitializing) {
+  if (!isReady && !initPromise) {
     bitmap.close();
     return Promise.reject(new Error("Vision worker is not initialized"));
   }
 
   return postToWorker<VisionResult>(
-    'DETECT_FRAME',
+    "DETECT_FRAME",
     { bitmap, timestamp, aspectRatio },
     [bitmap]
   );
 }
 
 /**
- * Clean up the worker and terminate its background thread.
+ * Clean up the worker and terminate its background thread immediately.
  */
 export async function closeVisionWorker(): Promise<void> {
+  workerEpoch++;
+  isReady = false;
+  initPromise = null;
+
   if (worker) {
     try {
-      await postToWorker('CLOSE');
-    } catch (e) {
-      // Ignore errors on close
+      worker.postMessage({ id: -1, type: "CLOSE" });
+    } catch {
+      // Ignore post errors on closing worker
     }
     worker.terminate();
     worker = null;
   }
-  isReady = false;
-  isInitializing = false;
-  for (const id in pendingPromises) {
-    delete pendingPromises[id];
-  }
+  rejectAllPending(new Error("Vision worker closed"));
 }

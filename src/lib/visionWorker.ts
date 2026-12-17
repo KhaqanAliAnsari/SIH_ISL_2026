@@ -1,9 +1,10 @@
 /**
  * visionWorker.ts
  *
- * Dedicated Web Worker for MediaPipe PoseLandmarker (full) + HandLandmarker inference.
- * Offloads landmark tracking off the main UI thread with rate-decoupled pose (~10 FPS),
- * full-rate hands (~30 FPS), One-Euro jitter filtering, and pose-assisted handedness resolution.
+ * Dedicated Web Worker for MediaPipe PoseLandmarker + HandLandmarker inference.
+ * Runs both pose and hands on every frame (`POSE_STRIDE = 1`) to avoid shoulder staircase
+ * lag and One-Euro filter resets, while restoring `self.ModuleFactory` across sequential
+ * task instantiations and GPU -> CPU fallbacks.
  */
 
 if (typeof (self as any).document === "undefined") {
@@ -33,7 +34,7 @@ import {
   type NormalizedLandmark,
 } from "@mediapipe/tasks-vision";
 import {
-  LEGACY_ASPECT_RATIO,
+  TEMPLATE_ASPECT_RATIO,
   createLandmarkerPair,
   extractHolisticFeatureVector,
   resolvePhysicalHands,
@@ -41,14 +42,35 @@ import {
 } from "./holisticLandmarker";
 import { HolisticLandmarkSmoother } from "./oneEuroFilter";
 
-const POSE_STRIDE = 3; // Shoulders/elbows change slowly (~10 FPS) while hands run at full FPS
-
 let poseLandmarker: PoseLandmarker | null = null;
 let handLandmarker: HandLandmarker | null = null;
 let lastTimestamp = 0;
-let lastPoseLandmarks: NormalizedLandmark[] | null = null;
-let poseFrameCounter = 0;
+let cachedModuleFactory: unknown = null;
 const smoother = new HolisticLandmarkSmoother();
+
+function hasWorkerWebGL(): boolean {
+  if (typeof OffscreenCanvas === "undefined") return false;
+  try {
+    const probe = new OffscreenCanvas(1, 1);
+    return Boolean(probe.getContext("webgl2") || probe.getContext("webgl"));
+  } catch {
+    return false;
+  }
+}
+
+async function ensureModuleFactory(wasmLoaderPath: string): Promise<void> {
+  if ((self as any).ModuleFactory) {
+    cachedModuleFactory = (self as any).ModuleFactory;
+    return;
+  }
+  if (!cachedModuleFactory && wasmLoaderPath) {
+    const mod = await import(/* @vite-ignore */ wasmLoaderPath);
+    cachedModuleFactory = mod?.default ?? (self as any).ModuleFactory ?? null;
+  }
+  if (cachedModuleFactory) {
+    (self as any).ModuleFactory = cachedModuleFactory;
+  }
+}
 
 self.onmessage = async (e: MessageEvent) => {
   const { id, type, payload } = e.data;
@@ -61,18 +83,29 @@ self.onmessage = async (e: MessageEvent) => {
 
         console.log(`[VisionWorker] Initializing FilesetResolver with wasmUrl: ${wasmUrl}`);
         const vision = await FilesetResolver.forVisionTasks(wasmUrl, true);
-        let activeDelegate: "GPU" | "CPU" = "GPU";
-        const canvasOption = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : undefined;
+        const restoreFactory = () => ensureModuleFactory(vision.wasmLoaderPath);
 
-        try {
+        let activeDelegate: "GPU" | "CPU" = hasWorkerWebGL() ? "GPU" : "CPU";
+        if (activeDelegate === "GPU") {
+          try {
+            [poseLandmarker, handLandmarker] = await createLandmarkerPair(
+              vision, poseModelUrl, handModelUrl, "GPU", restoreFactory
+            );
+          } catch (gpuError) {
+            console.warn("[VisionWorker] GPU initialization failed; falling back to CPU:", gpuError);
+            poseLandmarker?.close();
+            handLandmarker?.close();
+            poseLandmarker = null;
+            handLandmarker = null;
+            activeDelegate = "CPU";
+            [poseLandmarker, handLandmarker] = await createLandmarkerPair(
+              vision, poseModelUrl, handModelUrl, "CPU", restoreFactory
+            );
+          }
+        } else {
+          console.log("[VisionWorker] WebGL unavailable in worker; initializing CPU delegate");
           [poseLandmarker, handLandmarker] = await createLandmarkerPair(
-            vision, poseModelUrl, handModelUrl, "GPU", canvasOption
-          );
-        } catch (gpuError) {
-          console.warn("[VisionWorker] GPU initialization failed; falling back to CPU:", gpuError);
-          activeDelegate = "CPU";
-          [poseLandmarker, handLandmarker] = await createLandmarkerPair(
-            vision, poseModelUrl, handModelUrl, "CPU", canvasOption
+            vision, poseModelUrl, handModelUrl, "CPU", restoreFactory
           );
         }
 
@@ -120,28 +153,28 @@ self.onmessage = async (e: MessageEvent) => {
           }
           lastTimestamp = now;
 
-          if (poseFrameCounter % POSE_STRIDE === 0 || !lastPoseLandmarks) {
-            const poseResult = poseLandmarker.detectForVideo(bitmap as any, now);
-            const rawPose = poseResult.landmarks?.length ? poseResult.landmarks[0] : null;
-            lastPoseLandmarks = smoother.smoothPose(rawPose, now);
-          }
-          poseFrameCounter++;
+          // Run both pose and hands on every frame to keep shoulders/arms synchronized with hands
+          const poseResult = poseLandmarker.detectForVideo(bitmap as any, now);
+          const rawPose: NormalizedLandmark[] | null = poseResult.landmarks?.length
+            ? poseResult.landmarks[0]
+            : null;
+          const pose = smoother.smoothPose(rawPose, now);
 
           const handResult = handLandmarker.detectForVideo(bitmap as any, now);
           const resolved = resolvePhysicalHands(
             handResult.landmarks,
             handResult.handednesses,
-            lastPoseLandmarks
+            pose
           );
 
           const result: HolisticResult = {
-            pose: lastPoseLandmarks,
+            pose,
             leftHand: smoother.smoothLeftHand(resolved.leftHand, now),
             rightHand: smoother.smoothRightHand(resolved.rightHand, now),
           };
 
           const resolvedAspect =
-            aspectRatio ?? (bitmap.width && bitmap.height ? bitmap.width / bitmap.height : LEGACY_ASPECT_RATIO);
+            aspectRatio ?? (bitmap.width && bitmap.height ? bitmap.width / bitmap.height : TEMPLATE_ASPECT_RATIO);
           const featureVec = extractHolisticFeatureVector(result, resolvedAspect);
 
           bitmap.close();
@@ -162,17 +195,11 @@ self.onmessage = async (e: MessageEvent) => {
       }
 
       case "CLOSE": {
-        if (poseLandmarker) {
-          poseLandmarker.close();
-          poseLandmarker = null;
-        }
-        if (handLandmarker) {
-          handLandmarker.close();
-          handLandmarker = null;
-        }
+        poseLandmarker?.close();
+        handLandmarker?.close();
+        poseLandmarker = null;
+        handLandmarker = null;
         lastTimestamp = 0;
-        lastPoseLandmarks = null;
-        poseFrameCounter = 0;
         smoother.reset();
 
         (self as any).postMessage({ id, type: "CLOSE_OK" });

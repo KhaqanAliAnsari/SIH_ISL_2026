@@ -2,16 +2,17 @@
  * oneEuroFilter.ts
  *
  * Adaptive low-latency One-Euro smoothing for MediaPipe pose & hand landmarks
- * plus short persistence smoothing across transient 1-3 frame hand dropouts.
+ * plus brief persistence across transient hand detection dropouts.
  */
 
 import type { NormalizedLandmark } from "@mediapipe/tasks-vision";
 
-const DEFAULT_MIN_CUTOFF = 1.3;
-const DEFAULT_BETA = 0.035;
+const DEFAULT_MIN_CUTOFF = 1.2;
+const DEFAULT_BETA = 0.04;
 const DEFAULT_D_CUTOFF = 1.0;
 const HAND_HOLD_MS = 120;
-const RESET_GAP_MS = 240;
+const POSE_HOLD_MS = 120;
+const RESET_GAP_MS = 1000;
 
 function smoothingFactor(teSec: number, cutoff: number): number {
   const r = 2 * Math.PI * cutoff * teSec;
@@ -36,7 +37,7 @@ class ScalarOneEuro {
       return x;
     }
 
-    const te = Math.max(1 / 120, (timestampMs - this.prevT) / 1000);
+    const te = Math.max(1 / 120, Math.min(0.2, (timestampMs - this.prevT) / 1000));
     const dx = (x - this.prevX) / te;
     const alphaD = smoothingFactor(te, dCutoff);
     const dxHat = alphaD * dx + (1 - alphaD) * this.prevDx;
@@ -114,10 +115,10 @@ class LandmarkArrayFilter {
 }
 
 export class HolisticLandmarkSmoother {
-  // Lower minCutoff for pose anchors to suppress idle jitter while hands stay snappy.
-  private poseFilter = new LandmarkArrayFilter(33, 1.0, 0.025);
-  private leftHandFilter = new LandmarkArrayFilter(21, 1.5, 0.045);
-  private rightHandFilter = new LandmarkArrayFilter(21, 1.5, 0.045);
+  // Steady shoulders/elbows at rest while tracking torso shifts smoothly at full rate
+  private poseFilter = new LandmarkArrayFilter(33, 0.85, 0.05);
+  private leftHandFilter = new LandmarkArrayFilter(21, 1.4, 0.045);
+  private rightHandFilter = new LandmarkArrayFilter(21, 1.4, 0.045);
 
   reset(): void {
     this.poseFilter.reset();
@@ -126,7 +127,7 @@ export class HolisticLandmarkSmoother {
   }
 
   smoothPose(pose: NormalizedLandmark[] | null, timestampMs: number): NormalizedLandmark[] | null {
-    return this.poseFilter.update(pose, timestampMs, HAND_HOLD_MS);
+    return this.poseFilter.update(pose, timestampMs, POSE_HOLD_MS);
   }
 
   smoothLeftHand(hand: NormalizedLandmark[] | null, timestampMs: number): NormalizedLandmark[] | null {

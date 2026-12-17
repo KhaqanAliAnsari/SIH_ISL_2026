@@ -1,18 +1,18 @@
 # Graph Report - SIH_ISL_2026  (2026-12-17)
 
 ## Corpus Check
-- 80 files · ~152,405 words
+- 80 files · ~153,639 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 329 file(s) not represented in the graph (top: .npy 300, .xml 10, (none) 4)
 - WARNING: 329 of 438 files seen (75%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 1290 nodes · 1877 edges · 92 communities (43 shown, 49 thin omitted)
+- 1309 nodes · 1911 edges · 93 communities (45 shown, 48 thin omitted)
 - Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 89 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `cf2ee24f`
+- Built from commit: `1252e206`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -21,7 +21,8 @@
 - EmscriptenEH
 - readdir
 - readdir
-- mem0ai@^3.1.6
+- mem0-memory/package.json
+- update_config.cjs
 - vision_wasm_internal.js
 - App.tsx
 - index.ts
@@ -119,10 +120,10 @@
   needsTOBedone.md → src/components/VideoPanel.tsx
 - `Obsidian CLI Skill` --conceptually_related_to--> `Obsidian Flavored Markdown Skill`  [INFERRED]
   .agents/skills/obsidian-cli/SKILL.md → .agents/skills/obsidian-markdown/SKILL.md
+- `App()` --calls--> `VideoPanel()`  [EXTRACTED]
+  src/App.tsx → src/components/VideoPanel.tsx
 - `TemplateRecorderModal()` --calls--> `LiquidModal()`  [EXTRACTED]
   src/components/TemplateRecorderModal.tsx → src/components/LiquidModal.tsx
-- `saveTemplate()` --calls--> `saveCustomTemplate()`  [EXTRACTED]
-  src/components/TemplateRecorderModal.tsx → src/lib/templateStore.ts
 
 ## Import Cycles
 - None detected.
@@ -132,11 +133,19 @@
 - **Obsidian Ecosystem Skills** — agents_skills_json_canvas_skill, agents_skills_obsidian_cli_skill, agents_skills_obsidian_markdown_skill [EXTRACTED 0.90]
 - **KYC Workflow Loop** — readme_videopanel, readme_aiassistpanel, readme_kycprogressstrip, needtodone_auditmodal [EXTRACTED 0.95]
 
-## Communities (92 total, 49 thin omitted)
+## Communities (93 total, 48 thin omitted)
+
+### Community 4 - "mem0-memory/package.json"
+Cohesion: 0.19
+Nodes (12): dependencies, dotenv@^17.4.2, mem0ai@^3.1.6, @modelcontextprotocol/sdk@^1.4.1, description, dotenv, mem0ai, main (+4 more)
+
+### Community 5 - "update_config.cjs"
+Cohesion: 0.29
+Nodes (5): config, configPath, fs, os, path
 
 ### Community 20 - "App.tsx"
 Cohesion: 0.05
-Nodes (69): lucide-react, quick-liquid, react, App(), handleSelectDemoState(), handleTriggerLiveness(), AppView, AIAssistPanel() (+61 more)
+Nodes (70): lucide-react, quick-liquid, react, App(), handleSelectDemoState(), handleTriggerLiveness(), AppView, AIAssistPanel() (+62 more)
 
 ### Community 23 - "index.ts"
 Cohesion: 0.13
@@ -160,11 +169,11 @@ Nodes (24): GeminiKeyPool, LRUCache, 1. The Machine Learning Models & Tech Stack
 
 ### Community 48 - "dependencies"
 Cohesion: 0.08
-Nodes (24): dependencies, @capacitor/android@^8.5.0, @capacitor/camera@^8.2.3, @capacitor/core@^8.5.0, @capacitor/haptics@^8.0.2, @capacitor/splash-screen@^8.0.2, @capacitor/status-bar@^8.0.3, dotenv@^17.2.3 (+16 more)
+Nodes (26): dependencies, @capacitor/android@^8.5.0, @capacitor/camera@^8.2.3, @capacitor/core@^8.5.0, @capacitor/haptics@^8.0.2, @capacitor/splash-screen@^8.0.2, @capacitor/status-bar@^8.0.3, dotenv@^17.2.3 (+18 more)
 
 ### Community 61 - "VideoPanel.tsx"
 Cohesion: 0.06
-Nodes (61): @mediapipe/tasks-vision@^1.0.1, @mediapipe/tasks-vision, LiquidPopoverPanel(), LiquidPopoverPanelProps, TemplateRecorderModal(), handleStart(), saveTemplate(), startCountdown() (+53 more)
+Nodes (58): @capacitor/core, @mediapipe/tasks-vision, LiquidPopoverPanel(), LiquidPopoverPanelProps, resampleRecordedFrames(), TemplateRecorderModal(), handleStart(), saveTemplate() (+50 more)
 
 ### Community 66 - "abort"
 Cohesion: 0.18
@@ -175,8 +184,8 @@ Cohesion: 0.14
 Nodes (19): devDependencies, autoprefixer@^10.4.21, esbuild@^0.25.0, tailwindcss@^4.1.14, tsx@^4.21.0, @types/express@^4.17.21, @types/node@^22.14.0, typescript@~5.8.2 (+11 more)
 
 ### Community 74 - "dtwWorker.ts"
-Cohesion: 0.10
-Nodes (29): BufferedFrame, buildResampledWindow(), dtwCurrRow, dtwDistance(), dtwPrevRow, fetchTemplateBuffer(), fillSnapshot(), GestureTemplateClass (+21 more)
+Cohesion: 0.07
+Nodes (47): BufferedFrame, buildResampledWindow(), createEmptyCanonical(), dtwCurrRow, dtwDistance(), dtwPrevRow, fetchTemplateBuffer(), fillSnapshot() (+39 more)
 
 ### Community 75 - "abort"
 Cohesion: 0.18
@@ -191,8 +200,8 @@ Cohesion: 0.22
 Nodes (10): Audit Modal, Gemini API, Sentence Engine, Supabase, AI Assist Panel, Indian Sign Language (ISL), KYC Progress Strip, SignKYC — Bank Official Console (+2 more)
 
 ### Community 90 - "bundle-models.mjs"
-Cohesion: 0.06
-Nodes (30): __dirname, MEMORY_FILE, server, transport, dependencies, dotenv@^17.4.2, mem0ai@^3.1.6, @modelcontextprotocol/sdk@^1.4.1 (+22 more)
+Cohesion: 0.13
+Nodes (13): __dirname, MEMORY_FILE, server, transport, __dirname, downloadFile(), ensureDir(), main() (+5 more)
 
 ### Community 94 - "Obsidian Flavored Markdown Skill"
 Cohesion: 0.25
@@ -308,14 +317,14 @@ Nodes (3): config, @capacitor/cli@^8.5.0, @capacitor/cli
 
 ## Knowledge Gaps
 - **19 isolated node(s):** `RFC-2279`, `RFC-3629`, `RFC-2279`, `RFC-3629`, `RFC-2279` (+14 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 747 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **49 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 752 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **48 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `LRUCache` connect `SIH 2026 - Master Q&A & Architectural Deep Dive` to `index.ts`?**
-  _High betweenness centrality (0.364) - this node is a cross-community bridge._
+  _High betweenness centrality (0.366) - this node is a cross-community bridge._
 - **Are the 62 inferred relationships involving `ModuleFactory()` (e.g. with `__asyncjs__mediapipe_map_buffer_jspi()` and `BeginGlQueryTiming()`) actually correct?**
   _`ModuleFactory()` has 62 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `RFC-2279`, `RFC-3629`, `RFC-2279` to the rest of the system?**
@@ -323,8 +332,8 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `vision_wasm_internal.js` be split into smaller, more focused modules?**
   _Cohesion score 0.009389671361502348 - nodes in this community are weakly interconnected._
 - **Why does `@google/genai` connect `index.ts` to `package.json`?**
-  _High betweenness centrality (0.278) - this node is a cross-community bridge._
+  _High betweenness centrality (0.293) - this node is a cross-community bridge._
 - **Should `App.tsx` be split into smaller, more focused modules?**
-  _Cohesion score 0.05366336633663366 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.05319355464958261 - nodes in this community are weakly interconnected._
 - **Why does `ModuleFactory()` connect `ModuleFactory` to `instantiateArrayBuffer`, `makeEntry`, `makeBlendState`, `createWasm`, `run`, `makeVertexAttributes`, `makeColorAttachments`, `convertReturnValue`, `custom_emscripten_dbgn`, `doCallback`, `fullscreenChange`, `makeDepthStencilState`, `vision_wasm_module_internal.js`, `registerType`?**
-  _High betweenness centrality (0.175) - this node is a cross-community bridge._
+  _High betweenness centrality (0.177) - this node is a cross-community bridge._

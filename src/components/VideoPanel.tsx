@@ -21,7 +21,8 @@ import {
   closeMainThreadLandmarker,
   HAND_CONNECTIONS,
   POSE_UPPER_BODY_CONNECTIONS,
-  LEGACY_ASPECT_RATIO,
+  POSE_UPPER_BODY_INDICES,
+  TEMPLATE_ASPECT_RATIO,
   type HolisticResult,
 } from "../lib/holisticLandmarker";
 import {
@@ -129,11 +130,17 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
     recorderFrameHandlerRef.current = handler;
   }, []);
 
+  const handleCloseRecorder = useCallback(() => {
+    setIsRecorderOpen(false);
+  }, []);
+
   // Profiler metrics
-  const skippedDrawsRef = useRef(0);
-  const actualDrawsRef = useRef(0);
   const fpsFrameCountRef = useRef(0);
   const lastFpsTimeRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const isModelLoadingRef = useRef(false);
+  const isModelReadyRef = useRef(false);
+  const initAttemptIdRef = useRef(0);
   const [modelMode, setModelMode] = useState<"worker" | "main" | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
   const modelModeRef = useRef<"worker" | "main" | null>(null);
@@ -142,28 +149,42 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
 
   // ─── Initialize MediaPipe + Load Templates ─────────────────────────
   const initModel = useCallback(async () => {
-    if (modelReady || modelLoading) return;
+    if (isModelReadyRef.current || isModelLoadingRef.current) return;
+    isModelLoadingRef.current = true;
+    const attemptId = ++initAttemptIdRef.current;
     setModelLoading(true);
     setModelError(null);
     try {
       const { delegate } = await initVisionWorker();
+      if (!isMountedRef.current || attemptId !== initAttemptIdRef.current) return;
+      isModelReadyRef.current = true;
       setModelReady(true);
       setModelMode("worker");
       console.log(`[VideoPanel] MediaPipe initialized in visionWorker (${delegate})`);
     } catch (workerErr: any) {
+      if (!isMountedRef.current || attemptId !== initAttemptIdRef.current) return;
       console.warn("[VideoPanel] VisionWorker failed, attempting main-thread fallback:", workerErr);
       try {
         await initMainThreadLandmarker();
+        if (!isMountedRef.current || attemptId !== initAttemptIdRef.current) return;
+        isModelReadyRef.current = true;
         setModelReady(true);
         setModelMode("main");
         console.log("[VideoPanel] MediaPipe initialized on Main Thread fallback");
       } catch (mainErr: any) {
+        if (!isMountedRef.current || attemptId !== initAttemptIdRef.current) return;
         console.error("[VideoPanel] Both worker and main-thread MediaPipe failed:", mainErr);
         setModelError(mainErr?.message || workerErr?.message || "Failed to load MediaPipe");
       }
+    } finally {
+      if (attemptId === initAttemptIdRef.current) {
+        isModelLoadingRef.current = false;
+        if (isMountedRef.current) {
+          setModelLoading(false);
+        }
+      }
     }
-    setModelLoading(false);
-  }, [modelReady, modelLoading]);
+  }, []);
 
   const reloadTemplates = useCallback(async () => {
     try {
@@ -180,6 +201,10 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
     if (templatesLoaded) return;
     await reloadTemplates();
   }, [templatesLoaded, reloadTemplates]);
+
+  const handleTemplatesSaved = useCallback(() => {
+    void reloadTemplates();
+  }, [reloadTemplates]);
 
   const toggleWebcam = async () => {
     if (!useWebcam) {
@@ -215,6 +240,11 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
           });
         }
 
+        if (!isMountedRef.current) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           try {
@@ -225,7 +255,11 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
             }
           }
         }
-        setUseWebcam(true);
+        if (isMountedRef.current) {
+          setUseWebcam(true);
+        } else {
+          stream.getTracks().forEach((track) => track.stop());
+        }
       } catch (err) {
         console.error("[VideoPanel] Camera access failed:", err);
         setUseWebcam(false);
@@ -240,6 +274,10 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         stream.getTracks().forEach((track) => track.stop());
         videoRef.current.srcObject = null;
       }
+      if (canvasRef.current) {
+        const ctx = canvasRef.current.getContext("2d");
+        ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      }
       setUseWebcam(false);
       setHandVisible(false);
       setBufferFill(0);
@@ -248,11 +286,13 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
 
   // ─── Auto-start Webcam on Mount ────────────────────────────────────
   useEffect(() => {
-    let mounted = true;
+    isMountedRef.current = true;
     if (!useWebcam) {
       toggleWebcam().catch(err => console.error("Auto-start failed", err));
     }
-    return () => { mounted = false; };
+    return () => {
+      isMountedRef.current = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -291,10 +331,16 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         connections: [number, number][],
         baseColor: string,
         isHand: boolean,
-        label: string
+        label: string,
+        allowedIndices?: Set<number>
       ) => {
         const len = landmarks?.length || 0;
         if (len === 0) return;
+
+        const isVisible = (idx: number) =>
+          idx < len &&
+          (!allowedIndices || allowedIndices.has(idx)) &&
+          (isHand || (landmarks[idx].visibility ?? 1) >= 0.4);
 
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
@@ -305,18 +351,19 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         ctx.beginPath();
         for (let i = 0; i < connections.length; i++) {
           const [from, to] = connections[i];
-          if (from < len && to < len) {
+          if (isVisible(from) && isVisible(to)) {
             ctx.moveTo(landmarks[from].x * width, landmarks[from].y * height);
             ctx.lineTo(landmarks[to].x * width, landmarks[to].y * height);
           }
         }
         ctx.stroke();
 
-        // 2. Compound Path for standard Dots & Track Bounding Box Inline (1 fill instead of ~53)
+        // 2. Compound Path for standard Dots & Track Bounding Box Inline (1 fill)
         ctx.globalAlpha = 1.0;
         ctx.fillStyle = baseColor;
         ctx.beginPath();
         for (let i = 0; i < len; i++) {
+          if (!isVisible(i)) continue;
           const px = landmarks[i].x * width;
           const py = landmarks[i].y * height;
           if (px < minX) minX = px;
@@ -359,7 +406,7 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
           ctx.stroke();
         }
 
-        // 4. Bounding Box & Label
+        // 4. Bounding Box & Un-mirrored Label (canvas has CSS scaleX(-1))
         if (minX !== Infinity) {
           const pad = 14;
           ctx.strokeStyle = baseColor;
@@ -368,14 +415,25 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
           ctx.strokeRect(minX - pad, minY - pad, (maxX - minX) + pad * 2, (maxY - minY) + pad * 2);
           ctx.globalAlpha = 1.0;
 
+          ctx.save();
           ctx.font = "11px monospace";
           ctx.fillStyle = baseColor;
-          ctx.fillText(label, minX - pad, minY - pad - 6);
+          ctx.translate(maxX + pad, minY - pad - 6);
+          ctx.scale(-1, 1);
+          ctx.fillText(label, 0, 0);
+          ctx.restore();
         }
       };
 
       if (result.pose) {
-        drawPartBatched(result.pose, POSE_UPPER_BODY_CONNECTIONS, strokeColor, false, "Upper Body");
+        drawPartBatched(
+          result.pose,
+          POSE_UPPER_BODY_CONNECTIONS,
+          strokeColor,
+          false,
+          "Upper Body",
+          POSE_UPPER_BODY_INDICES
+        );
       }
       if (result.leftHand) {
         drawPartBatched(result.leftHand, HAND_CONNECTIONS, "#00E5FF", true, "Left Hand");
@@ -400,22 +458,27 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
     if (!useWebcam || !modelReady) return;
 
     isRunningRef.current = true;
+    const videoEl = videoRef.current as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+      cancelVideoFrameCallback?: (handle: number) => void;
+    }) | null;
+    const hasRVFC = Boolean(videoEl && typeof videoEl.requestVideoFrameCallback === "function");
+    let vfcHandle = 0;
 
-    const runDetection = () => {
+    const processVideoFrame = (frameTime: number, mediaTime?: number) => {
       if (!isRunningRef.current) return;
 
       const video = videoRef.current;
       const canvas = canvasRef.current;
       if (!video || !canvas || video.readyState < 2) {
-        animFrameRef.current = requestAnimationFrame(runDetection);
+        scheduleNext();
         return;
       }
 
-      // Match canvas to video dimensions
       if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
         canvas.width = video.videoWidth || 800;
         canvas.height = video.videoHeight || 500;
-        canvasCtxRef.current = null; // force context refresh if dimensions changed
+        canvasCtxRef.current = null;
       }
 
       if (!canvasCtxRef.current) {
@@ -423,14 +486,14 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
       }
       const ctx = canvasCtxRef.current;
       if (!ctx) {
-        animFrameRef.current = requestAnimationFrame(runDetection);
+        scheduleNext();
         return;
       }
 
       const handleDetectedFrame = (
         result: HolisticResult,
         featureVec: Float32Array,
-        frameTime: number
+        sampleTime: number
       ) => {
         const detected = isBodyDetected(featureVec);
 
@@ -438,7 +501,11 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         lastFeatureVecRef.current = featureVec;
         handVisibleRef.current = detected;
 
-        if (recorderFrameHandlerRef.current && featureVec) {
+        if (
+          recorderFrameHandlerRef.current &&
+          detected &&
+          (result.leftHand !== null || result.rightHand !== null)
+        ) {
           recorderFrameHandlerRef.current(featureVec);
         }
 
@@ -448,8 +515,8 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
           ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
 
-        if (detected && frameTime >= dtwCooldownUntilRef.current) {
-          pushFrame(featureVec, frameTime).then(fill => {
+        if (detected && sampleTime >= dtwCooldownUntilRef.current) {
+          pushFrame(featureVec, sampleTime).then(fill => {
             bufferFillRef.current = fill;
           });
 
@@ -474,20 +541,20 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         }
       };
 
-      if (video.currentTime !== lastVideoTimeRef.current) {
-        const frameTime = performance.now();
+      const frameToken = mediaTime ?? video.currentTime;
+      if (hasRVFC || frameToken !== lastVideoTimeRef.current) {
         const aspectRatio =
           video.videoWidth && video.videoHeight
             ? video.videoWidth / video.videoHeight
-            : LEGACY_ASPECT_RATIO;
+            : TEMPLATE_ASPECT_RATIO;
 
         if (modelModeRef.current === "main") {
-          lastVideoTimeRef.current = video.currentTime;
+          lastVideoTimeRef.current = frameToken;
           const result = detectMainThread(video, frameTime);
           const featureVec = extractHolisticFeatureVector(result, aspectRatio);
           handleDetectedFrame(result, featureVec, frameTime);
         } else if (!isDetectingRef.current) {
-          lastVideoTimeRef.current = video.currentTime;
+          lastVideoTimeRef.current = frameToken;
           isDetectingRef.current = true;
 
           createImageBitmap(video)
@@ -506,20 +573,20 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
             })
             .catch(err => {
               isDetectingRef.current = false;
+              if (!isRunningRef.current) return;
               console.warn("[VideoPanel] Detection frame dropped:", err);
               consecutiveWorkerErrorsRef.current++;
               if (consecutiveWorkerErrorsRef.current > 5 && modelModeRef.current === "worker") {
                 console.warn("[VideoPanel] Repeated worker detection failures. Switching to main-thread fallback...");
                 consecutiveWorkerErrorsRef.current = 0;
                 initMainThreadLandmarker().then(() => {
-                  setModelMode("main");
+                  if (isRunningRef.current) setModelMode("main");
                 }).catch(e => console.error("Main thread fallback also failed:", e));
               }
             });
         }
       }
 
-      // Throttled UI state flush (~30Hz) for buttery smooth buffer filling
       const now = performance.now();
       if (now - lastUiFlushRef.current > 32) {
         lastUiFlushRef.current = now;
@@ -535,13 +602,29 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
         lastFpsTimeRef.current = now;
       }
 
-      animFrameRef.current = requestAnimationFrame(runDetection);
+      scheduleNext();
     };
 
-    animFrameRef.current = requestAnimationFrame(runDetection);
+    const scheduleNext = () => {
+      if (!isRunningRef.current) return;
+      if (hasRVFC && videoEl?.requestVideoFrameCallback) {
+        vfcHandle = videoEl.requestVideoFrameCallback((now, meta) => {
+          processVideoFrame(now || performance.now(), meta?.mediaTime);
+        });
+      } else {
+        animFrameRef.current = requestAnimationFrame(() => {
+          processVideoFrame(performance.now());
+        });
+      }
+    };
+
+    scheduleNext();
 
     return () => {
       isRunningRef.current = false;
+      if (hasRVFC && vfcHandle && videoEl?.cancelVideoFrameCallback) {
+        videoEl.cancelVideoFrameCallback(vfcHandle);
+      }
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
       }
@@ -552,6 +635,9 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
   useEffect(() => {
     return () => {
       isRunningRef.current = false;
+      initAttemptIdRef.current++;
+      isModelLoadingRef.current = false;
+      isModelReadyRef.current = false;
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
       }
@@ -608,7 +694,7 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
           width={800}
           height={500}
           className="absolute inset-0 w-full h-full pointer-events-none z-10"
-          style={useWebcam ? { transform: "scaleX(-1)" } : undefined}
+          style={useWebcam ? { transform: "scaleX(-1)", objectFit: "cover" } : undefined}
         />
 
         {/* Floating Video Overlay Top HUD Capsules */}
@@ -1071,11 +1157,9 @@ export const VideoPanel: React.FC<VideoPanelProps> = ({
 
       <TemplateRecorderModal
         isOpen={isRecorderOpen}
-        onClose={() => setIsRecorderOpen(false)}
+        onClose={handleCloseRecorder}
         registerFrameHandler={handleRegisterFrameHandler}
-        onTemplatesSaved={() => {
-          void reloadTemplates();
-        }}
+        onTemplatesSaved={handleTemplatesSaved}
       />
     </div>
   );

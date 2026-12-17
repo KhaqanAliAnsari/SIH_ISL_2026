@@ -115,13 +115,11 @@ export function pushGesture(
   gesture: string,
   confidence: number
 ): void {
-  // Ignore gestures while waiting for API response
-  if (state === "DISPATCHING" || state === "WAITING_RESPONSE") {
-    console.log(`[SentenceEngine] Ignoring gesture "${gesture}" — currently ${state}`);
-    return;
-  }
-
   if (isStopGesture(gesture)) {
+    if (state === "DISPATCHING" || state === "WAITING_RESPONSE") {
+      console.log(`[SentenceEngine] Ignoring STOP while ${state}`);
+      return;
+    }
     // ─── STOP sign → dispatch the accumulated sentence ───
     console.log("[SentenceEngine] STOP gesture detected — dispatching sentence");
     dispatchSentence("manual");
@@ -136,7 +134,7 @@ export function pushGesture(
       return;
     }
   }
-  // ─── Accumulate token ───
+  // ─── Accumulate token (also allows queuing next sentence during WAITING_RESPONSE) ───
   const token: SentenceToken = {
     word: gesture,
     confidence,
@@ -145,13 +143,14 @@ export function pushGesture(
 
   tokenBuffer.push(token);
 
-  // Transition to ACCUMULATING if we were IDLE
   if (state === "IDLE") {
     setState("ACCUMULATING");
   }
 
   callbacks?.onTokensChange([...tokenBuffer]);
-  resetIdleTimer();
+  if (state === "ACCUMULATING") {
+    resetIdleTimer();
+  }
 
   console.log(
     `[SentenceEngine] Token added: "${gesture}" (${confidence}%) | Buffer: [${tokenBuffer.map(t => t.word).join(", ")}]`
@@ -238,6 +237,9 @@ async function dispatchSentence(reason: DispatchReason): Promise<void> {
 
   setState("WAITING_RESPONSE");
 
+  const abortCtrl = new AbortController();
+  const timeoutId = setTimeout(() => abortCtrl.abort(), 8000);
+
   try {
     let data: any = {};
     const storedKey = typeof window !== 'undefined' ? localStorage.getItem("SIH_GEMINI_API_KEY") : null;
@@ -258,6 +260,7 @@ async function dispatchSentence(reason: DispatchReason): Promise<void> {
       response = await fetch(geminiEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: abortCtrl.signal,
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { temperature: 0.2 }
@@ -279,6 +282,7 @@ async function dispatchSentence(reason: DispatchReason): Promise<void> {
       response = await fetch(API_ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: abortCtrl.signal,
         body: JSON.stringify({
           tokens: tokensToSend.map(t => ({
             word: t.word,
@@ -319,7 +323,13 @@ async function dispatchSentence(reason: DispatchReason): Promise<void> {
     callbacks?.onSentenceComplete(fallbackSentence);
     callbacks?.onError(err.message || "Failed to phrase sentence");
   } finally {
-    setState("IDLE");
+    clearTimeout(timeoutId);
+    if (tokenBuffer.length > 0) {
+      setState("ACCUMULATING");
+      resetIdleTimer();
+    } else {
+      setState("IDLE");
+    }
   }
 }
 

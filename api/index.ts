@@ -116,7 +116,7 @@ Format: {"sentence": "the phrased sentence", "corrections": ["list of inferences
     // All resilience (multi-key rotation, retry, caching, dedup) is handled by the pool
     const result = await geminiPool.generateContent(
       {
-        model: "gemini-3.6-flash",
+        model: "gemini-2.5-flash",
         contents: prompt,
         config: {
           responseMimeType: "application/json",
@@ -167,7 +167,7 @@ Generate a structured JSON response with:
 
     // Audit reports are less frequent — no caching needed, but still get multi-key retry
     const result = await geminiPool.generateContent({
-      model: "gemini-3.6-flash",
+      model: "gemini-2.5-flash",
       contents: prompt,
       config: {
         responseMimeType: "application/json",
